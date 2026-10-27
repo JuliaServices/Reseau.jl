@@ -416,10 +416,109 @@ function _run_quic_trim!()::Nothing
     return nothing
 end
 
+function _quic_trim_seal!(keys, buf::Vector{UInt8}, layout, payload::Vector{UInt8})::Nothing
+    append!(buf, payload)
+    payload_last = Reseau.QUIC._end_packet!(buf, layout)
+    Reseau.QUIC._seal_packet!(keys, buf, layout.first, layout.pn_offset, layout.pn_len, payload_last, Int64(2))
+    return nothing
+end
+
+# Builds a datagram of an Initial and a 1-RTT packet, seals both, then parses
+# the datagram back and opens each packet.
+function _quic_trim_datagram!(initial_keys, onertt_keys)::Nothing
+    QP = Reseau.QUIC
+    dcid = UInt8[0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08]
+    payload = fill(0x01, 24)
+    buf = UInt8[]
+    layout = QP._begin_long_packet!(buf, QP._PacketType.Initial, QP._QUIC_V1, dcid, UInt8[0x01], UInt8[0x02], Int64(2), 4)
+    _quic_trim_seal!(initial_keys, buf, layout, payload)
+    layout = QP._begin_short_packet!(buf, dcid, Int64(2), 2; key_phase = true)
+    _quic_trim_seal!(onertt_keys, buf, layout, payload)
+    count = 0
+    for (keys, header) in zip((initial_keys, onertt_keys), QP._datagram_packets(buf, 1, length(buf), length(dcid)))
+        opened = QP._open_packet!(keys, buf, header.first, header.pn_offset, header.last, Int64(1))
+        opened === nothing && error("QUIC trim packet failed to open")
+        buf[opened[2]:opened[3]] == payload || error("QUIC trim packet payload mismatch")
+        count += 1
+    end
+    count == 2 || error("QUIC trim datagram did not parse into two packets")
+    return nothing
+end
+
+# Encodes one of every frame type and decodes them back, so the decoder's
+# handler call is compiled for each frame struct.
+function _quic_trim_frames!()::Nothing
+    QP = Reseau.QUIC
+    buf = UInt8[]
+    data = UInt8[0x01, 0x02, 0x03]
+    QP._append_padding!(buf, 2)
+    QP._append_ping_frame!(buf)
+    QP._append_ack_frame!(buf, [UInt64(9):UInt64(10), UInt64(1):UInt64(5)], UInt64(3))
+    QP._append_ack_frame!(buf, [UInt64(4):UInt64(4)], UInt64(0); ecn = (UInt64(1), UInt64(0), UInt64(2)))
+    QP._append_reset_stream_frame!(buf, UInt64(0), UInt64(1), UInt64(2))
+    QP._append_stop_sending_frame!(buf, UInt64(0), UInt64(1))
+    QP._append_crypto_frame!(buf, UInt64(0), data)
+    QP._append_new_token_frame!(buf, data)
+    QP._append_stream_frame!(buf, UInt64(4), UInt64(7), data; fin = true)
+    QP._append_max_data_frame!(buf, UInt64(100))
+    QP._append_max_stream_data_frame!(buf, UInt64(4), UInt64(100))
+    QP._append_max_streams_frame!(buf, true, UInt64(10))
+    QP._append_data_blocked_frame!(buf, UInt64(100))
+    QP._append_stream_data_blocked_frame!(buf, UInt64(4), UInt64(100))
+    QP._append_streams_blocked_frame!(buf, false, UInt64(10))
+    QP._append_new_connection_id_frame!(buf, UInt64(1), UInt64(0), data, zeros(UInt8, 16))
+    QP._append_retire_connection_id_frame!(buf, UInt64(0))
+    QP._append_path_challenge_frame!(buf, UInt64(7))
+    QP._append_path_response_frame!(buf, UInt64(7))
+    QP._append_connection_close_frame!(buf, UInt64(0), UInt64(0), data)
+    QP._append_handshake_done_frame!(buf)
+    QP._append_stream_frame!(buf, UInt64(8), UInt64(0), data; explicit_length = false)
+    count = Ref(0)
+    acked = Ref(UInt64(0))
+    # The handler names `Reseau.QUIC` directly: a captured module variable would
+    # make every lookup inside the closure dynamic.
+    result = QP._decode_frames(buf, 1, length(buf), QP._PacketType.OneRTT) do frame
+        count[] += 1
+        if frame isa Reseau.QUIC._AckFrame
+            for r in Reseau.QUIC._ack_ranges(buf, frame)
+                acked[] += UInt64(length(r))
+            end
+        end
+        return nothing
+    end
+    result.error === nothing || error("QUIC trim frames failed to decode")
+    count[] == 22 || error("QUIC trim decoded the wrong number of frames")
+    acked[] == 8 || error("QUIC trim ACK ranges mismatch")
+    return nothing
+end
+
+# Compiles every packet protection and wire format path: AES-128-GCM Initial
+# keys on a long header, ChaCha20-Poly1305 keys after a key update on a short
+# header, and building and parsing Retry and Version Negotiation packets.
+function _run_quic_packet_protection_trim!()::Nothing
+    QP = Reseau.QUIC
+    dcid = UInt8[0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08]
+    secret = fill(0x11, 32)
+    _quic_trim_datagram!(QP._initial_packet_keys(dcid)[1], QP._next_packet_keys(QP._PacketKeys(UInt16(0x1303), secret)))
+    retry = QP._retry_packet(QP._QUIC_V1, UInt8[0x01], UInt8[0x02], UInt8[0x03], dcid)
+    QP._valid_retry_integrity(dcid, retry) || error("QUIC trim Retry tag mismatch")
+    header = QP._parse_packet(retry, 1, length(retry), 0)
+    (header !== nothing && header.type == QP._PacketType.Retry) || error("QUIC trim Retry did not parse")
+    vn = QP._version_negotiation_packet(UInt8[0x01], UInt8[0x02], UInt32[QP._QUIC_V1])
+    header = QP._parse_packet(vn, 1, length(vn), 0)
+    header === nothing && error("QUIC trim Version Negotiation did not parse")
+    # Version 1 and a greased version.
+    listed = QP._version_negotiation_versions(vn, header)
+    (length(listed) == 2 && QP._QUIC_V1 in listed) || error("QUIC trim Version Negotiation versions mismatch")
+    return nothing
+end
+
 function @main(args::Vector{String})::Cint
     _ = args
     run_tls_trim_sample()
     _run_quic_trim!()
+    _run_quic_packet_protection_trim!()
+    _quic_trim_frames!()
     return 0
 end
 

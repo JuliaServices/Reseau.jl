@@ -21,6 +21,7 @@ Reseau.TCP
 Reseau.Unix
 Reseau.UDP
 Reseau.TLS
+Reseau.QUIC
 ```
 
 ## TCP

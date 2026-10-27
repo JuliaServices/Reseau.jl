@@ -19,6 +19,7 @@ include("3_udp.jl")
 include("4_host_resolvers.jl")
 include("5_socks.jl")
 include("5_tls.jl")
+include("6_quic.jl")
 include("6_precompile_workload.jl")
 
 end
