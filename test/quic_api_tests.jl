@@ -151,8 +151,8 @@ _qa_locked(f, ep) = lock(f, ep.lock)
             function quiet_packet_count()
                 deadline = time() + 10
                 while time() < deadline
-                    client_space = lock(() -> (app_space(client).ack_pending, isempty(app_space(client).sent), app_space(client).next_pn), client.ep.lock)
-                    server_quiet = lock(() -> !app_space(server).ack_pending && isempty(app_space(server).sent), server.ep.lock)
+                    client_space = lock(() -> (app_space(client).ack_pending, !QA._ack_eliciting_in_flight(app_space(client)), app_space(client).next_pn), client.ep.lock)
+                    server_quiet = lock(() -> !app_space(server).ack_pending && !QA._ack_eliciting_in_flight(app_space(server)), server.ep.lock)
                     !client_space[1] && client_space[2] && server_quiet && return client_space[3]
                     sleep(0.005)
                 end
