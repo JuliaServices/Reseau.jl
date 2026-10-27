@@ -169,7 +169,7 @@ using Reseau
         h = _QcnHarness(drop = (from_client, n) -> n >= 2)
         _qcn_exchange!(h)
         client = h.client
-        @test isempty(client.spaces[QCN._HANDSHAKE_SPACE].sent)
+        @test !QCN._ack_eliciting_in_flight(client.spaces[QCN._HANDSHAKE_SPACE])
         @test client.spaces[QCN._HANDSHAKE_SPACE].write_keys !== nothing
         t = QCN._next_timeout(client)
         @test t < client.last_activity + client.idle_timeout_ns

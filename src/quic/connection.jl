@@ -71,9 +71,11 @@ end
 end
 
 """
-An ack-eliciting packet awaiting acknowledgment: its size, counted in flight,
-and its frames; the largest packet number an ACK frame in it acknowledged (-1
-for none); and whether a probe timeout already queued its frames again.
+A packet awaiting acknowledgment: its size, counted in flight, and its frames;
+the largest packet number an ACK frame in it acknowledged (-1 for none); and
+whether a probe timeout already queued its frames again. A packet that is not
+ack-eliciting has no frames and counts 0 bytes in flight; it is kept only for
+the RTT sample its acknowledgment may give (RFC 9002 Section 5.2).
 """
 struct _SentPacket
     pn::Int64
@@ -86,6 +88,14 @@ end
 
 _SentPacket(pn::Integer, time_sent::Integer, size::Integer, frames::Vector{_SentFrame}) =
     _SentPacket(Int64(pn), Int64(time_sent), Int(size), frames, Int64(-1), false)
+
+_ack_eliciting(p::_SentPacket)::Bool = !isempty(p.frames)
+
+# Packets that are not ack-eliciting are kept only for RTT samples, which the
+# newest give, so once a space holds this many packets the oldest of those
+# goes as another is sent: a peer that never acknowledges them cannot grow the
+# list without bound. (quic-go instead stops sending at MaxTrackedSentPackets.)
+const _MAX_TRACKED_SENT_PACKETS = 10_000
 
 # A packet built into the datagram, sealed once the datagram is complete.
 struct _PendingPacket
@@ -106,7 +116,7 @@ _PendingPacket(space::Int, layout::_PacketLayout, payload_last::Int, pn::Int64) 
     _PacketSpace
 
 State for one packet number space: its keys, packet numbers sent and received,
-the CRYPTO stream at its encryption level, and packets in flight.
+the CRYPTO stream at its encryption level, and packets awaiting acknowledgment.
 `ack_pending` means an ack-eliciting packet arrived since the last ACK, which
 is due at `ack_deadline`. `last_ack_largest` is the largest packet number the
 last ACK sent reported (-1 before the first), and `ack_floor` the lowest the
@@ -187,6 +197,9 @@ Base.@kwdef mutable struct _Connection
     min_rtt::Int64 = Int64(0)
     latest_rtt::Int64 = Int64(0)
     has_rtt_sample::Bool = false
+    # When the packet whose acknowledgment gave the last RTT sample was sent,
+    # in any packet number space.
+    largest_acked_time::Int64 = typemin(Int64)
     pto_count::Int = 0
     # NewReno (RFC 9002 Section 7): packets sent at or before
     # `recovery_start` do not grow the window or cause another reduction.
@@ -1217,16 +1230,21 @@ function _on_ack!(conn::_Connection, space::_PacketSpace, idx::Int, buf::Vector{
         end
     end
     isempty(newly_acked) && return nothing
-    for p in newly_acked
-        p.pn == largest || continue
-        # Only ack-eliciting packets are tracked, so this one qualifies (RFC 9002 Section 5.1).
+    # An RTT sample needs the largest packet acknowledged to be newly
+    # acknowledged, and an ack-eliciting packet among those newly acknowledged
+    # (RFC 9002 Section 5.2). As in quic-go, a packet sent before the one that
+    # gave the last sample, in any packet number space, gives none: the peer
+    # may have held it until it could decrypt it, which inflates the sample.
+    p = newly_acked[end]
+    if p.pn == largest && p.time_sent >= conn.largest_acked_time && any(_ack_eliciting, newly_acked)
         ack_delay = idx == _APPLICATION_SPACE ? _trusted_ack_delay_ns(conn, frame.delay) : Int64(0)
         _update_rtt!(conn, now - p.time_sent, ack_delay)
+        conn.largest_acked_time = p.time_sent
     end
     # Whether the window was in use is judged once, before this ACK empties it.
     limited = _cwnd_limited(conn)
     for p in newly_acked
-        _cc_on_acked!(conn, p, now, limited)
+        _ack_eliciting(p) && _cc_on_acked!(conn, p, now, limited)
         for f in p.frames
             _on_frame_acked!(conn, space, f)
         end
@@ -1302,9 +1320,12 @@ function _detect_lost_packets!(conn::_Connection, space::_PacketSpace, now::Int6
     kept = 0
     for p in space.sent
         if p.pn < space.largest_acked && (space.largest_acked - p.pn >= _PACKET_THRESHOLD || p.time_sent <= lost_before)
+            # Only packets in flight count as lost to congestion control.
+            if _ack_eliciting(p)
+                p.resent || (conn.packets_lost += 1)
+                latest_lost_sent = max(latest_lost_sent, p.time_sent)
+            end
             _requeue_lost!(conn, space, p)
-            p.resent || (conn.packets_lost += 1)
-            latest_lost_sent = max(latest_lost_sent, p.time_sent)
         else
             p.pn < space.largest_acked && (space.loss_time = min(space.loss_time, p.time_sent + loss_delay))
             kept += 1
@@ -1628,12 +1649,13 @@ function _build_datagram!(conn::_Connection, now::Int64)::Union{Nothing, Vector{
     path_padded && _pad_last_packet!(buf, packets, min(_MAX_DATAGRAM_SIZE, max_size))
     _seal_datagram!(conn, buf, packets, now)
     for (i, p) in enumerate(packets)
+        space = conn.spaces[p.space]
         if !p.ack_eliciting
-            _return_frame_list!(conn, p.frames)
+            length(space.sent) >= _MAX_TRACKED_SENT_PACKETS && _forget_oldest_ack_only!(conn, space)
+            push!(space.sent, _SentPacket(p.pn, now, 0, p.frames, p.ack_largest, false))
             continue
         end
         size = (i < length(packets) ? packets[i + 1].layout.first : length(buf) + 1) - p.layout.first
-        space = conn.spaces[p.space]
         push!(space.sent, _SentPacket(p.pn, now, size, p.frames, p.ack_largest, false))
         space.time_of_last_ack_eliciting = now
         conn.bytes_in_flight += size
@@ -1644,6 +1666,14 @@ function _build_datagram!(conn::_Connection, now::Int64)::Union{Nothing, Vector{
         _drop_encryption_level!(conn, _INITIAL_SPACE, now)
     end
     return buf
+end
+
+function _forget_oldest_ack_only!(conn::_Connection, space::_PacketSpace)::Nothing
+    i = findfirst(!_ack_eliciting, space.sent)
+    i === nothing && return nothing
+    _return_frame_list!(conn, space.sent[i].frames)
+    deleteat!(space.sent, i)
+    return nothing
 end
 
 # The ACK Delay field (RFC 9000 Section 19.3): how long the largest packet
@@ -1725,6 +1755,8 @@ function _pto_duration(conn::_Connection, idx::Int)::Int64
     return duration > (cap >> shift) ? cap : duration << shift
 end
 
+_ack_eliciting_in_flight(space::_PacketSpace)::Bool = any(_ack_eliciting, space.sent)
+
 # The earliest probe timeout and its space, or nothing.
 function _pto_deadline(conn::_Connection)::Union{Nothing, Tuple{Int64, Int}}
     # A server that may not send must not arm the timer; a datagram from the
@@ -1733,7 +1765,7 @@ function _pto_deadline(conn::_Connection)::Union{Nothing, Tuple{Int64, Int}}
     best = nothing
     for idx in 1:3
         space = conn.spaces[idx]
-        (space.discarded || isempty(space.sent)) && continue
+        (space.discarded || !_ack_eliciting_in_flight(space)) && continue
         # Application data probes wait for handshake confirmation (RFC 9002 Section 6.2.1).
         idx == _APPLICATION_SPACE && !conn.handshake_confirmed && continue
         t = space.time_of_last_ack_eliciting + _pto_duration(conn, idx)
@@ -1849,7 +1881,7 @@ function _handle_timeout!(conn::_Connection, now::Int64)::Nothing
         for i in eachindex(space.sent)
             n == 0 && break
             p = space.sent[i]
-            p.resent && continue
+            (p.resent || !_ack_eliciting(p)) && continue
             for f in p.frames
                 _on_frame_lost!(conn, space, f)
             end
@@ -1858,7 +1890,7 @@ function _handle_timeout!(conn::_Connection, now::Int64)::Nothing
         end
         # Two probes, as quic-go sends; one when nothing is in flight, where
         # the probe only unblocks a server at its amplification limit.
-        space.probes = isempty(space.sent) ? 1 : 2
+        space.probes = _ack_eliciting_in_flight(space) ? 2 : 1
     end
     return nothing
 end

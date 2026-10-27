@@ -234,7 +234,11 @@ function _qga_sent!(conn::QGA._Connection, idx::Int, pn::Integer; time::Int64, s
     space.next_pn = max(space.next_pn, Int64(pn) + 1)
     conn.bytes_sent += size
     conn.last_send_time = time
-    ack_eliciting || return nothing
+    if !ack_eliciting
+        # Kept, out of flight, for the RTT sample its acknowledgment may give.
+        push!(space.sent, QGA._SentPacket(Int64(pn), time, 0, QGA._SentFrame[], Int64(ack_largest), false))
+        return nothing
+    end
     frames = [QGA._SentFrame(QGA._SF_CRYPTO, UInt64(0), Int64(pn), Int64(1), false)]
     push!(space.sent, QGA._SentPacket(Int64(pn), time, size, frames, Int64(ack_largest), false))
     space.time_of_last_ack_eliciting = time
@@ -1091,22 +1095,39 @@ end
             @test [send_eliciting!(e, T) for _ in 1:3] == [0, 1, 2]
             @test _qga_history(e) == [0, 1, 2]
         end
+        # Since quic-go #5494, non-ack-eliciting packets are saved too (for
+        # RTT samples), but don't count as outstanding.
         @testset "saves non-ack-eliciting packets" begin
             e = _qga_end()
             @test send_ack_only!(e, T) == 0
             @test send_eliciting!(e, T) == 1
             @test send_ack_only!(e, T) == 2
             @test send_eliciting!(e, T) == 3
-            @test _qga_history(e) == [1, 3]
+            @test _qga_history(e) == [0, 1, 2, 3]
+            @test [QGA._ack_eliciting(p) for p in e.conn.spaces[3].sent] == [false, true, false, true]
         end
-        @testset "doesn't save non-ack-eliciting packets" begin
+        # Differs from quic-go, which stops sending at MaxTrackedSentPackets:
+        # the oldest non-ack-eliciting packets are forgotten instead.
+        @testset "keeps a bounded number of non-ack-eliciting packets" begin
+            e = _qga_end()
+            @test send_eliciting!(e, T) == 0
+            for _ in 1:(QGA._MAX_TRACKED_SENT_PACKETS + 10)
+                send_ack_only!(e, T)
+            end
+            sent = e.conn.spaces[3].sent
+            @test length(sent) == QGA._MAX_TRACKED_SENT_PACKETS
+            @test sent[1].pn == 0 && QGA._ack_eliciting(sent[1])
+            @test sent[2].pn == 12  # 1 to 11 were forgotten
+            @test last(sent).pn == QGA._MAX_TRACKED_SENT_PACKETS + 10
+        end
+        @testset "saves non-ack-eliciting packets, with skipped packet numbers" begin
             e = _qga_end()
             e.conn.spaces[3].next_pn = 1
             @test send_eliciting!(e, T) == 1
             e.conn.spaces[3].next_pn = 3  # 2 is never sent
             @test send_ack_only!(e, T) == 3
             @test send_eliciting!(e, T) == 4
-            @test _qga_history(e) == [1, 4]
+            @test _qga_history(e) == [1, 3, 4]
         end
         @testset "gets the length" begin
             e = _qga_end()
@@ -1367,6 +1388,55 @@ end
             end
 
             @testset "calculating RTT" begin
+                # quic-go v0.64.1 TestSentPacketHandlerRTT (#5494): a sample
+                # needs the largest acknowledged to be newly acknowledged, and
+                # some newly acknowledged packet to be ack-eliciting (RFC 9002
+                # Section 5.2), not the largest one itself.
+                @testset "TestSentPacketHandlerRTT" begin
+                    e = _qga_end(server = true)
+                    now = T
+                    _qga_sent!(e, 3, 0; time = now)
+                    _qga_sent!(e, 3, 1; time = now, ack_eliciting = false)
+                    _qga_sent!(e, 3, 2; time = now)
+                    # the RTT is recorded, since the largest acknowledged packet is ack-eliciting
+                    now += 200 * _QGA_MS
+                    @test _qga_ack!(e, 3, [0:2], now) === nothing
+                    @test e.conn.latest_rtt == 200 * _QGA_MS
+
+                    _qga_sent!(e, 3, 3; time = now, ack_eliciting = false)
+                    _qga_sent!(e, 3, 4; time = now, ack_eliciting = false)
+                    now += 500 * _QGA_MS
+                    # only non-ack-eliciting packets are newly acknowledged, so the RTT is not updated
+                    @test _qga_ack!(e, 3, [1:4], now) === nothing
+                    @test e.conn.latest_rtt == 200 * _QGA_MS
+
+                    _qga_sent!(e, 3, 5; time = now)
+                    _qga_sent!(e, 3, 6; time = now, ack_eliciting = false)
+                    now += 800 * _QGA_MS
+                    # largest acknowledged packet is not ack-eliciting, but one new ack-eliciting
+                    # packet was acknowledged, so the RTT is updated
+                    @test _qga_ack!(e, 3, [5:6], now) === nothing
+                    @test e.conn.latest_rtt == 800 * _QGA_MS
+                end
+                # quic-go v0.64.1 TestSentPacketHandlerRTTAcrossPacketNumberSpaces (#5493).
+                @testset "TestSentPacketHandlerRTTAcrossPacketNumberSpaces" begin
+                    e = _qga_end()
+                    _qga_sent!(e, 1, 0; time = T)                 # initial1
+                    _qga_sent!(e, 2, 0; time = T + _QGA_SEC)      # handshake1
+                    _qga_sent!(e, 1, 1; time = T + 2 * _QGA_SEC)  # initial2
+                    _qga_sent!(e, 2, 1; time = T + 2 * _QGA_SEC)  # handshake2
+
+                    @test _qga_ack!(e, 1, [0:1], T + 3 * _QGA_SEC) === nothing
+                    @test e.conn.latest_rtt == _QGA_SEC
+
+                    # No RTT measurement, since the second initial packet was sent after the first handshake packet.
+                    @test _qga_ack!(e, 2, [0:0], T + 4 * _QGA_SEC) === nothing
+                    @test e.conn.latest_rtt == _QGA_SEC
+
+                    # This causes an RTT measurement, since the second handshake packet was sent last.
+                    @test _qga_ack!(e, 2, [0:1], T + 5 * _QGA_SEC) === nothing
+                    @test e.conn.latest_rtt == 3 * _QGA_SEC
+                end
                 @testset "computes the RTT" begin
                     e = ack_ctx()
                     # First, fake the sent times of the first, second and last packet
@@ -1643,6 +1713,27 @@ end
                 @test _qga_pto_mode(e) == 3
                 @test _qga_tx!(e, T).packets[3].ack_eliciting
                 @test _qga_pto_mode(e) != 3
+            end
+            # quic-go v0.64.1 testSentPacketHandlerPTO (#5539): once the last
+            # ack-eliciting packet is acknowledged, the timer is cancelled,
+            # though a non-ack-eliciting packet is still kept.
+            @testset "cancels the PTO once only non-ack-eliciting packets are left" begin
+                e = _qga_end(server = true)
+                e.conn.address_validated = true
+                _qga_confirm!(e)
+                _qga_sent!(e, 3, 0; time = T)
+                _qga_sent!(e, 3, 1; time = T, ack_eliciting = false)
+                @test _qga_timer(e) == QGA._pto_deadline(e.conn)[1]
+                @test _qga_ack!(e, 3, [0:0], T + _QGA_SEC) === nothing
+                @test _qga_history(e) == [1]
+                @test _qga_timer(e) === nothing
+                # A probe timeout resends only ack-eliciting packets' frames.
+                _qga_sent!(e, 3, 2; time = T + _QGA_SEC, ack_eliciting = false)
+                _qga_sent!(e, 3, 3; time = T + _QGA_SEC)
+                _qga_fire!(e, _qga_timer(e))
+                @test _qga_pto_mode(e) == 3
+                @test _qga_lost(e) == [3]
+                @test [p.resent for p in e.conn.spaces[3].sent] == [false, false, true]
             end
             @testset "only counts ack-eliciting packets as probe packets" begin
                 e = _qga_end(server = true)
