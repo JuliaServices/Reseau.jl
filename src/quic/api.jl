@@ -77,6 +77,19 @@ end
 
 const _StreamEnd = Union{Nothing, StreamResetError, StreamStoppedError}
 
+"""
+    StreamOpenCancelledError
+
+[`open_stream`](@ref) was waiting for stream credit when
+[`cancel_pending_opens!`](@ref) was called on its connection.
+"""
+struct StreamOpenCancelledError <: Exception end
+
+function Base.showerror(io::IO, ::StreamOpenCancelledError)
+    print(io, "QUIC stream open was cancelled while waiting for stream credit")
+    return nothing
+end
+
 # One connection on an endpoint. `cond` belongs to the endpoint's lock.
 # `failure` says why the socket failed under it; `routes` are the
 # Destination Connection IDs that reach it.
@@ -98,6 +111,9 @@ mutable struct _ConnSlot
     open_waiting_bidi::Vector{Int}
     open_waiting_uni::Vector{Int}
     tickets::Int
+    # Calls to `cancel_pending_opens!`: a task in `open_stream` that saw this
+    # change while it waited was cancelled.
+    open_cancels::Int
     handshake_seen::Bool
     peer::Union{Nothing, UDP.SocketEndpoint}
     failure::Union{Nothing, String}
@@ -460,7 +476,7 @@ function _new_slot!(ep::_Endpoint, conn::_Connection, peer::Union{Nothing, UDP.S
     lk = ep.lock
     slot = _ConnSlot(
         conn, Threads.Condition(lk), Threads.Condition(lk), Threads.Condition(lk), Threads.Condition(lk),
-        UInt64[], UInt64[], Int[], Int[], 0, false, peer, nothing, Vector{UInt8}[], false, true,
+        UInt64[], UInt64[], Int[], Int[], 0, 0, false, peer, nothing, Vector{UInt8}[], false, true,
     )
     push!(ep.slots, slot)
     _add_route!(ep, slot, conn.local_cid)
@@ -1192,10 +1208,11 @@ end
 
 Open a bidirectional stream, or a unidirectional one this endpoint sends
 on. Waits while the peer's stream limit allows no more; throws
-`UDP.DeadlineExceededError` when `deadline_ns` passes first. Callers that
-wait get streams in the order they began to wait, before any later caller,
-as in quic-go: a deadline already past opens a stream only if one is free
-and no other caller is waiting for it.
+`UDP.DeadlineExceededError` when `deadline_ns` passes first, and
+[`StreamOpenCancelledError`](@ref) when [`cancel_pending_opens!`](@ref) is
+called while it waits. Callers that wait get streams in the order they began
+to wait, before any later caller, as in quic-go: a deadline already past
+opens a stream only if one is free and no other caller is waiting for it.
 """
 function open_stream(c::Connection; bidi::Bool = true, deadline_ns::Integer = 0)::Stream
     ep = c.ep
@@ -1204,9 +1221,11 @@ function open_stream(c::Connection; bidi::Bool = true, deadline_ns::Integer = 0)
     queue = bidi ? slot.open_waiting_bidi : slot.open_waiting_uni
     ticket = 0
     lock(ep.lock)
+    cancels = slot.open_cancels
     try
         while true
             _check_conn!(slot)
+            slot.open_cancels == cancels || throw(StreamOpenCancelledError())
             # Only the longest waiting caller, or anyone while none waits.
             if isempty(queue) || first(queue) == ticket
                 id = _open_stream!(slot.conn; bidi)
@@ -1228,6 +1247,27 @@ function open_stream(c::Connection; bidi::Bool = true, deadline_ns::Integer = 0)
         end
         unlock(ep.lock)
     end
+end
+
+"""
+    cancel_pending_opens!(connection)
+
+Wake every task waiting in [`open_stream`](@ref) on `connection` for stream
+credit, which then throws [`StreamOpenCancelledError`](@ref); later calls
+wait as usual. For example, HTTP/3 refuses new requests once the peer sends
+GOAWAY, as quic-go cancels the waiting OpenStreamSync calls.
+"""
+function cancel_pending_opens!(c::Connection)::Nothing
+    ep = c.ep
+    slot = c.slot
+    lock(ep.lock)
+    try
+        slot.open_cancels += 1
+        notify(slot.cond; all = true)
+    finally
+        unlock(ep.lock)
+    end
+    return nothing
 end
 
 """

@@ -90,6 +90,9 @@ FIN.
   peer's RESET_STREAM, and writes after this endpoint's `reset_stream!`.
 - [`QUIC.StreamStoppedError`](@ref QUIC.StreamStoppedError): writes after the
   peer's STOP_SENDING, and reads after this endpoint's `stop_sending!`.
+- [`QUIC.StreamOpenCancelledError`](@ref QUIC.StreamOpenCancelledError):
+  `open_stream` calls waiting for stream credit when
+  [`QUIC.cancel_pending_opens!`](@ref QUIC.cancel_pending_opens!) is called.
 - [`QUIC.ConnectionError`](@ref QUIC.ConnectionError): any operation once the
   connection has closed, saying who closed it and with what code. An idle
   connection closes after 30 seconds, or the peer's shorter idle timeout.

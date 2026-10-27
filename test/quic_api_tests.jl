@@ -483,6 +483,36 @@ _qa_locked(f, ep) = lock(f, ep.lock)
         end
     end
 
+    @testset "cancel_pending_opens! wakes the callers waiting in open_stream" begin
+        listener, client, server = _qa_pair(server_kw = (; max_streams_bidi = 1))
+        try
+            first_stream = QA.open_stream(client)
+            waiters = [Threads.@spawn(try
+                QA.open_stream(client; deadline_ns = _qa_deadline())
+            catch ex
+                ex
+            end) for _ in 1:2]
+            # Both wait in line for stream credit.
+            @test timedwait(() -> _qa_locked(() -> length(client.slot.open_waiting_bidi), client.ep) == 2, 10) == :ok
+            QA.cancel_pending_opens!(client)
+            for t in waiters
+                @test fetch(t) isa QA.StreamOpenCancelledError
+            end
+            # Later callers wait as usual, and get the stream once it is free.
+            @test isempty(client.slot.open_waiting_bidi)
+            later = Threads.@spawn QA.open_stream(client; deadline_ns = _qa_deadline())
+            write(first_stream, "a")
+            closewrite(first_stream)
+            peer = QA.accept_stream(server)
+            @test String(read(peer)) == "a"
+            closewrite(peer)
+            @test eof(first_stream)
+            @test QA.stream_id(fetch(later)) == 4
+        finally
+            _qa_close_all(listener, client, server)
+        end
+    end
+
     @testset "connect gives up at its deadline when nobody answers" begin
         silent = UDA.listen(UDA.loopback_addr(0))
         try

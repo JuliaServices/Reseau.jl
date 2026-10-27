@@ -228,6 +228,7 @@ Connection
 Listener
 alpn_protocol
 open_stream
+cancel_pending_opens!
 accept_stream
 Base.close(::Connection)
 Stream
@@ -242,6 +243,7 @@ set_write_deadline!
 ConnectionError
 StreamResetError
 StreamStoppedError
+StreamOpenCancelledError
 ```
 
 ## Internal Support Layers
