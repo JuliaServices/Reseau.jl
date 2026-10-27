@@ -129,10 +129,10 @@ end
 
 Decode and validate the peer's transport parameters. `from_server` says which
 side sent them, since some may only come from a server. Unknown parameters are
-ignored.
+ignored, but none, known or not, may appear twice (Section 7.4).
 """
 function _decode_transport_parameters(bytes::Vector{UInt8}; from_server::Bool)::Union{_TransportParameters, _TransportError}
-    seen = UInt64[]
+    seen = Set{UInt64}()
     odcid = nothing
     max_idle_timeout_ms = UInt64(0)
     reset_token = nothing
@@ -160,9 +160,9 @@ function _decode_transport_parameters(bytes::Vector{UInt8}; from_server::Bool)::
         len <= UInt64(last - pos + 1) || return _tp_error("transport parameter runs past the extension")
         value = pos:(pos + Int(len) - 1)
         pos = value.stop + 1
-        id > _TP_RETRY_SOURCE_CONNECTION_ID && continue  # unknown, including greased IDs
         id in seen && return _tp_error("duplicate transport parameter")
         push!(seen, id)
+        id > _TP_RETRY_SOURCE_CONNECTION_ID && continue  # unknown, including greased IDs
         if !from_server && (id == _TP_ORIGINAL_DESTINATION_CONNECTION_ID || id == _TP_STATELESS_RESET_TOKEN ||
                             id == _TP_PREFERRED_ADDRESS || id == _TP_RETRY_SOURCE_CONNECTION_ID)
             return _tp_error("client sent a server-only transport parameter")
@@ -216,6 +216,10 @@ function _decode_transport_parameters(bytes::Vector{UInt8}; from_server::Bool)::
             end
         end
     end
+    # A server that chose a zero-length connection ID has no use for another
+    # address's (Section 18.2).
+    preferred_address !== nothing && iscid !== nothing && isempty(iscid) &&
+        return _tp_error("a server with a zero-length connection ID sent a preferred_address")
     return _TransportParameters(
         odcid, max_idle_timeout_ms, reset_token, max_udp_payload_size, initial_max_data,
         bidi_local, bidi_remote, uni, streams_bidi, streams_uni, ack_delay_exponent,

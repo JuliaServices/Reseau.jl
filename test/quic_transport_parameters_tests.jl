@@ -78,6 +78,10 @@ end
         bad = vcat(UInt8[127, 0, 0, 1, 0x11, 0x5c], zeros(UInt8, 16), UInt8[0x11, 0x5d, 0x00], rand(UInt8, 16))
         @test _qtp_error(_qtp_param(0x0d, bad))
         @test _qtp_error(_qtp_param(0x0d, value[1:(end - 1)]))
+        # Nor offer one at all when its own connection ID is zero-length.
+        @test _qtp_decode(vcat(_qtp_param(0x0f, cid), _qtp_param(0x0d, value))).preferred_address == value
+        @test _qtp_error(vcat(_qtp_param(0x0f, UInt8[]), _qtp_param(0x0d, value)))
+        @test _qtp_error(vcat(_qtp_param(0x0d, value), _qtp_param(0x0f, UInt8[])))
     end
 
     @testset "unknown and reserved parameters are ignored" begin
@@ -89,6 +93,8 @@ end
 
     @testset "malformed lists are TRANSPORT_PARAMETER_ERROR" begin
         @test _qtp_error(vcat(_qtp_varint_param(0x04, 1), _qtp_varint_param(0x04, 2)))  # duplicate
+        @test _qtp_error(vcat(_qtp_param(0x4000, UInt8[]), _qtp_param(0x4000, UInt8[0x01])))  # duplicate unknown
+        @test _qtp_error(vcat(_qtp_param(27, UInt8[]), _qtp_varint_param(0x04, 1), _qtp_param(27, UInt8[])))  # duplicate greased
         @test _qtp_error(_qtp_varint_param(0x04, 1)[1:(end - 1)])                          # truncated value
         @test _qtp_error(UInt8[0x04])                                                      # no length
         @test _qtp_error(_qtp_param(0x04, UInt8[0x01, 0x02]))                              # integer with trailing bytes
