@@ -553,6 +553,10 @@ end
 function _confirm_handshake!(conn::_Connection, now::Int64)::Nothing
     conn.handshake_confirmed = true
     conn.state == _ConnState.Established && (conn.state = _ConnState.Confirmed)
+    # A client drops its Initial keys once it sends a Handshake packet, but a
+    # misbehaving server can confirm the handshake first (quic-go's fix for
+    # CVE-2025-59530).
+    _drop_encryption_level!(conn, _INITIAL_SPACE, now)
     _drop_encryption_level!(conn, _HANDSHAKE_SPACE, now)
     _pmtu_start!(conn)
     return nothing

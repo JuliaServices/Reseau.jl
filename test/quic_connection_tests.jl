@@ -103,6 +103,25 @@ using Reseau
         @test handshake_done_drops[] == 1
     end
 
+    # quic-go connection_test.go, testConnectionHandshakeClient (#5354): the
+    # Initial keys go when the handshake is confirmed, even if a misbehaving
+    # server sends HANDSHAKE_DONE before the client sent a Handshake packet,
+    # which is when a client drops them otherwise (CVE-2025-59530).
+    @testset "drops Initial keys when the handshake is confirmed" begin
+        h = _QcnHarness()
+        _qcn_deliver!(h, true, QCN._next_datagram!(h.client, h.now))
+        while (d = QCN._next_datagram!(h.server, h.now)) !== nothing
+            _qcn_deliver!(h, false, d)
+        end
+        @test QCN._handshake_complete(h.client)
+        @test !h.client.spaces[QCN._INITIAL_SPACE].discarded
+        _qcn_inject!(h, false, _qcn_frames(QCN._append_handshake_done_frame!))
+        @test QCN._handshake_confirmed(h.client)
+        @test h.client.spaces[QCN._INITIAL_SPACE].discarded
+        @test h.client.spaces[QCN._HANDSHAKE_SPACE].discarded
+        @test h.client.spaces[QCN._INITIAL_SPACE].read_keys === nothing
+    end
+
     @testset "reordered and duplicated datagrams" begin
         # The server's first two datagrams arrive in reverse order.
         h = _QcnHarness(hold = (from_client, n) -> !from_client && n == 1)
