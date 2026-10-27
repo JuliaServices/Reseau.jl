@@ -162,6 +162,40 @@ using Reseau
         @test QCN._next_datagram!(h.client, h.now) === nothing
     end
 
+    @testset "every 20th ACK-only packet carries a PING" begin
+        # quic-go's "adds a PING frame when it's supposed to send a
+        # ack-eliciting packet": after MaxNonAckElicitingAcks packets with only
+        # an ACK, the next one is made ack-eliciting, and the one after is not.
+        h = _QcnHarness()
+        @test _qcn_run!(h)
+        _qcn_exchange!(h)
+        client = h.client
+        space = client.spaces[QCN._APPLICATION_SPACE]
+        before = length(space.sent)
+        # The handshake may already have ended in ACK-only packets.
+        n0 = client.non_ack_eliciting_acks
+        pings = Int[]
+        for i in 1:(2 * (QCN._MAX_NON_ACK_ELICITING_ACKS + 1))
+            # Two ack-eliciting packets call for an ACK at once.
+            _qcn_inject!(h, false, _qcn_frames(QCN._append_ping_frame!))
+            _qcn_inject!(h, false, _qcn_frames(QCN._append_ping_frame!))
+            dgram = QCN._next_datagram!(client, h.now)
+            @test dgram !== nothing
+            p = space.sent[end]
+            QCN._ack_eliciting(p) && push!(pings, i)
+            @test p.ack_largest >= 0
+            QCN._receive_datagram!(h.server, dgram, h.now)
+        end
+        @test length(space.sent) == before + 2 * (QCN._MAX_NON_ACK_ELICITING_ACKS + 1)
+        @test pings == [QCN._MAX_NON_ACK_ELICITING_ACKS + 1, 2 * (QCN._MAX_NON_ACK_ELICITING_ACKS + 1)] .- n0
+        # The server acknowledges the PINGs' packets, and with them the
+        # ACK-only packets before, which are then no longer kept.
+        last_ping = space.sent[end].pn
+        @test !_qcn_run!(h; done = h -> false, max_time = h.now + 1_000_000_000)
+        @test space.largest_acked >= last_ping
+        @test all(p -> QCN._ack_eliciting(p) || p.pn > space.largest_acked, space.sent)
+    end
+
     @testset "a client with nothing in flight probes until confirmed" begin
         # The server's Initial acknowledges the ClientHello, then everything
         # else is lost, so the client has nothing in flight while the server

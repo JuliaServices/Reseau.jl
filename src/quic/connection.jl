@@ -97,6 +97,12 @@ _ack_eliciting(p::_SentPacket)::Bool = !isempty(p.frames)
 # list without bound. (quic-go instead stops sending at MaxTrackedSentPackets.)
 const _MAX_TRACKED_SENT_PACKETS = 10_000
 
+# An endpoint that only sends ACK frames gets no acknowledgment of them, so
+# after this many 1-RTT packets with an ACK and nothing ack-eliciting in a row
+# the next one carries a PING (RFC 9000 Section 13.2.4), as quic-go's
+# MaxNonAckElicitingAcks. Their acknowledgment frees those kept for RTT samples.
+const _MAX_NON_ACK_ELICITING_ACKS = 19
+
 # A packet built into the datagram, sealed once the datagram is complete.
 struct _PendingPacket
     space::Int
@@ -201,6 +207,8 @@ Base.@kwdef mutable struct _Connection
     # in any packet number space.
     largest_acked_time::Int64 = typemin(Int64)
     pto_count::Int = 0
+    # 1-RTT packets sent in a row with an ACK and nothing ack-eliciting.
+    non_ack_eliciting_acks::Int = 0
     # NewReno (RFC 9002 Section 7): packets sent at or before
     # `recovery_start` do not grow the window or cause another reduction.
     cwnd::Int = _INITIAL_WINDOW
@@ -1627,6 +1635,19 @@ function _build_datagram!(conn::_Connection, now::Int64)::Union{Nothing, Vector{
                 push!(frames, _SentFrame(_SF_PING))
             end
             space.probes -= 1
+        end
+        if idx == _APPLICATION_SPACE
+            if !isempty(frames)
+                conn.non_ack_eliciting_acks = 0
+            elseif ack_largest >= 0
+                if conn.non_ack_eliciting_acks >= _MAX_NON_ACK_ELICITING_ACKS && max_size - length(buf) - _AEAD_TAG_LEN >= 1
+                    _append_ping_frame!(buf)
+                    push!(frames, _SentFrame(_SF_PING))
+                    conn.non_ack_eliciting_acks = 0
+                else
+                    conn.non_ack_eliciting_acks += 1
+                end
+            end
         end
         if length(buf) < payload_first
             resize!(buf, layout.first - 1)  # nothing fit

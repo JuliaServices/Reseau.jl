@@ -1086,6 +1086,8 @@ end
         function send_ack_only!(e, now)
             s = e.conn.spaces[3]
             _qga_rx!(e, s.largest_received + 2, now)  # a gap: acknowledged at once
+            # Not the 20th ACK-only packet in a row, which carries a PING.
+            e.conn.non_ack_eliciting_acks = 0
             p = _qga_tx!(e, now).packets[3]
             @test !p.ack_eliciting
             return p.pn
