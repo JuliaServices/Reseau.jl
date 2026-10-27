@@ -568,9 +568,9 @@ end
         end
 
         @testset "finishing" begin
-            # quic-go's Finish runs when a level's keys are dropped. Through
-            # a connection: the server's Initial CRYPTO stream gets data the
-            # TLS stack cannot use before the client drops its Initial keys.
+            # quic-go's Finish runs when the next level's read keys arrive.
+            # Through a connection: the server's Initial CRYPTO stream gets
+            # data the TLS stack cannot use before the client's Handshake keys.
             function initial_leftover(offset_after_sh, data)
                 h = _QcnHarness()
                 _qcn_deliver!(h, true, QGS._next_datagram!(h.client, h.now))
@@ -590,7 +590,8 @@ end
 
             @testset "errors if there's still data to read at a higher offset after finishing" begin
                 h = initial_leftover(10, Vector{UInt8}("foobar"))
-                @test h.client.spaces[1].discarded
+                # Caught as the Handshake keys arrive, before the Initial keys go.
+                @test !h.client.spaces[1].discarded
                 @test _qgs_code(h.client) == QGS._PROTOCOL_VIOLATION
                 @test h.client.error.reason == "encryption level changed, but crypto stream has more data to read"
             end
@@ -678,9 +679,8 @@ end
         _qcn_deliver!(h, true, QGS._next_datagram!(h.client, h.now))
         _qgs_inject_space!(h, false, 1, (b = UInt8[]; QGS._append_crypto_frame!(b, UInt64(5000), Vector{UInt8}("foo")); b); pad_to = 1200)
         _qcn_run!(h; max_time = h.now + 5_000_000_000)
-        @test h.client.spaces[1].discarded
         # quic-go: "encryption level changed, but crypto stream has more data
-        # to read" (RFC 9001 Section 4.1.3).
+        # to read" (RFC 9001 Section 4.1.3), once the Handshake read keys arrive.
         @test _qgs_code(h.client) == QGS._PROTOCOL_VIOLATION
     end
 
@@ -704,6 +704,30 @@ end
         _qcn_run!(h; max_time = h.now + 5_000_000_000)
         @test h.server.spaces[2].discarded
         @test _qgs_code(h.server) == QGS._PROTOCOL_VIOLATION
+    end
+
+    # Ported from quic-go's connection_test.go (#5824):
+    # TestConnectionFinishesCryptoStreamWhenReadKeysBecomeAvailable. The data
+    # sits at a higher offset in the previous level's CRYPTO stream when the
+    # next level's read keys arrive, which is an error at once.
+    # Differs from quic-go: the keys come from a real handshake rather than a
+    # mocked event, so the data goes at offset 5000, past the real handshake
+    # messages, not 1; and the client is tested, which, unlike the server,
+    # does not drop the earlier level's keys as the next level's arrive.
+    for (name, idx, deliver!) in (
+            ("EventReceivedHandshakeReadKeys", 1, h -> _qcn_deliver!(h, false, QGS._next_datagram!(h.server, h.now))),
+            ("EventReceived1RTTReadKeys", 2, h -> while (d = QGS._next_datagram!(h.server, h.now)) !== nothing
+                _qcn_deliver!(h, false, d)
+            end))
+        @testset "finishes the CRYPTO stream when read keys become available: $name" begin
+            h = _QcnHarness()
+            _qcn_deliver!(h, true, QGS._next_datagram!(h.client, h.now))
+            @test isempty(QGS._crypto_receive!(h.client.spaces[idx].crypto_recv, UInt64(5000), Vector{UInt8}("foo")))
+            deliver!(h)
+            @test h.client.spaces[idx + 1].read_keys !== nothing
+            @test _qgs_code(h.client) == QGS._PROTOCOL_VIOLATION
+            @test h.client.error.reason == "encryption level changed, but crypto stream has more data to read"
+        end
     end
 end
 

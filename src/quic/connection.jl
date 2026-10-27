@@ -485,8 +485,16 @@ function _process_tls_events!(conn::_Connection, now::Int64)::Nothing
         if kind == TLS.QUICEventKind.WriteData
             _crypto_queue!(conn.spaces[_space_index(e.level)].crypto_send, e.data)
         elseif kind == TLS.QUICEventKind.SetReadSecret
-            conn.spaces[_space_index(e.level)].read_keys = _event_packet_keys(e)
+            idx = _space_index(e.level)
+            conn.spaces[idx].read_keys = _event_packet_keys(e)
             e.level == TLS.QUICEncryptionLevel.Application && (conn.invalid_packet_limit = _aead_integrity_limit(e.suite))
+            # TLS reads at the new level from now on, so CRYPTO data held at
+            # the level before can never be read, as quic-go checks once the
+            # read keys arrive rather than once that level's keys are dropped.
+            if idx > _INITIAL_SPACE && _crypto_unread(conn.spaces[idx - 1])
+                _close!(conn, _crypto_unread_error(), now)
+                return nothing
+            end
         elseif kind == TLS.QUICEventKind.SetWriteSecret
             conn.spaces[_space_index(e.level)].write_keys = _event_packet_keys(e)
         elseif kind == TLS.QUICEventKind.TransportParameters
@@ -681,14 +689,19 @@ function _discard_space!(conn::_Connection, idx::Int)::Nothing
     return nothing
 end
 
-# An encryption level ends: its packet number space goes. CRYPTO data still
-# held there past what TLS was given can never be read, which is a
-# PROTOCOL_VIOLATION (RFC 9001 Section 4.1.3), as quic-go treats it.
+# CRYPTO data held past what TLS was given, which once TLS moves on to the
+# next encryption level can never be read: a PROTOCOL_VIOLATION (RFC 9001
+# Section 4.1.3), as quic-go treats it.
+_crypto_unread(space::_PacketSpace)::Bool = !space.discarded && !isempty(space.crypto_recv.fragments)
+_crypto_unread_error()::_TransportError =
+    _TransportError(_PROTOCOL_VIOLATION, UInt64(0), "encryption level changed, but crypto stream has more data to read")
+
+# An encryption level ends: its packet number space goes. CRYPTO data that
+# arrived there after the next level's read keys is still unread.
 function _drop_encryption_level!(conn::_Connection, idx::Int, now::Int64)::Nothing
-    space = conn.spaces[idx]
-    leftover = !space.discarded && !isempty(space.crypto_recv.fragments)
+    leftover = _crypto_unread(conn.spaces[idx])
     _discard_space!(conn, idx)
-    leftover && _close!(conn, _TransportError(_PROTOCOL_VIOLATION, UInt64(0), "encryption level changed, but crypto stream has more data to read"), now)
+    leftover && _close!(conn, _crypto_unread_error(), now)
     return nothing
 end
 
