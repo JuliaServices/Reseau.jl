@@ -211,6 +211,39 @@ alert_code
 Base.close(::QUICConn)
 ```
 
+## QUIC
+
+```@meta
+CurrentModule = Reseau.QUIC
+```
+
+```@docs
+connect
+listen
+accept
+Base.close(::Listener)
+local_addr
+remote_addr
+Connection
+Listener
+alpn_protocol
+open_stream
+accept_stream
+Base.close(::Connection)
+Stream
+stream_id
+isbidi
+Base.readbytes!(::Stream, ::AbstractVector{UInt8}, ::Integer)
+Base.closewrite(::Stream)
+reset_stream!
+stop_sending!
+set_read_deadline!
+set_write_deadline!
+ConnectionError
+StreamResetError
+StreamStoppedError
+```
+
 ## Internal Support Layers
 
 These modules power the public transport surface and are documented here for

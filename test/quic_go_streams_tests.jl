@@ -8,13 +8,15 @@
 #
 # quic-go splits these jobs into separate objects tested with mocks. Here each
 # `It` is ported to whatever tests the same observable behavior most directly:
-# the buffers (`_Reassembly`, `_StreamSendBuffer`, `_CryptoSendBuffer`), or a
+# the buffers (`_Reassembly`, `_StreamSendBuffer`, `_CryptoSendBuffer`), a
 # `_Connection` driven through the in-memory harness (frames are injected with
-# `_qcn_inject!` and what a side sends is decrypted with its peer's keys).
-# Testset names are quic-go's Describe/Context/It text. Where our behavior
-# differs from quic-go's on purpose, a `# Differs from quic-go:` note says why
-# and the test asserts ours; otherwise the assertion of quic-go's behavior is
-# kept as `@test_broken` with a `# BUG?:` note.
+# `_qcn_inject!` and what a side sends is decrypted with its peer's keys), or
+# the public `Reseau.QUIC.Stream` API over loopback UDP for blocking reads,
+# writes, deadlines and accepts. Testset names are quic-go's Describe/Context/It
+# text. Where our behavior differs from quic-go's on purpose, a `# Differs
+# from quic-go:` note says why and the test asserts ours; otherwise the
+# assertion of quic-go's behavior is kept as `@test_broken` with a `# BUG?:`
+# note.
 #
 # Adaptations:
 # - Stream IDs: quic-go's unit tests use stream 1337 in isolation; here a
@@ -64,6 +66,7 @@ using Random
 @isdefined(_QcnHarness) || include("quic_harness.jl")
 
 const QGS = Reseau.QUIC
+const UDGS = Reseau.UDP
 
 # quic-go's protocol.MaxByteCount, for "no upper end" in frame-sorter gaps.
 const _QGS_MAX = typemax(Int64)
@@ -376,11 +379,58 @@ const _QGS_SORTER_CASES = let M = _QGS_MAX, m2 = 64, m3 = 43, m4 = 32, m6 = 22, 
     ]
 end
 
+# ---------------------------------------------------------------------------
+# The public API over loopback.
+
+_qgs_deadline(seconds::Real) = Int64(time_ns()) + round(Int64, seconds * 1e9)
 _qgs_err(f) = try
     f()
     nothing
 catch ex
     ex
+end
+
+function _qgs_api(f; server_kw = (;), client_kw = (;))
+    listener = QGS.listen(UDGS.loopback_addr(0), _qcn_server_config(); server_kw...)
+    client = server = nothing
+    try
+        port = QGS.local_addr(listener).port
+        accepted = Threads.@spawn QGS.accept(listener; deadline_ns = _qgs_deadline(30))
+        client = QGS.connect(UDGS.loopback_addr(port), _qcn_client_config(); deadline_ns = _qgs_deadline(30), client_kw...)
+        server = fetch(accepted)
+        f(client, server)
+    finally
+        client === nothing || close(client)
+        server === nothing || close(server)
+        close(listener)
+    end
+    return nothing
+end
+
+# Whether task `t` finishes within `seconds`.
+_qgs_finishes(t::Task, seconds::Real) = timedwait(() -> istaskdone(t), seconds; pollint = 0.005) == :ok
+
+# Runs `f` in a task; returns the task, whose result is `f`'s exception (or
+# nothing) and the time_ns() it finished.
+_qgs_spawn(f) = Threads.@spawn begin
+    err = _qgs_err(f)
+    (err, Int64(time_ns()))
+end
+
+# Whether a task finished (at `t_ns`) around `deadline_ns`.
+_qgs_near(t_ns, deadline_ns) = deadline_ns - 2_000_000 <= t_ns <= deadline_ns + 150_000_000
+
+# A write that blocks: the server allows 1000 bytes on the stream and never
+# reads, so writes beyond the send buffer limit wait.
+const _QGS_BLOCKING_WRITE = QGS._SEND_BUFFER_LIMIT + 5000
+const _QGS_SMALL_WINDOW = (; max_stream_data = 1000)
+
+# Lets the peer see stream `s` by writing a byte, and accepts it there.
+function _qgs_accept_peer(s, peer_conn)
+    write(s, UInt8[0x2a])
+    p = QGS.accept_stream(peer_conn; deadline_ns = _qgs_deadline(10))
+    @test read(p, 1) == UInt8[0x2a]
+    return p
 end
 
 @testset "quic_go_streams_tests.jl" begin
@@ -2643,6 +2693,716 @@ end
         rng = Xoshiro(10)
         results = [find!(h, h.client, rng, 32; random_losses = max_random_loss) for _ in 1:500]
         @test all(r -> r[1], results)
+    end
+end
+
+# Blocking behavior, deadlines, cancellation errors and accepts, through the
+# public Stream API over loopback UDP.
+@testset "Receive Stream (public API)" begin
+    # A stream from the client, accepted and read up to here by the server.
+    function accepted(c, srv; bidi = true)
+        s = QGS.open_stream(c; bidi)
+        return s, _qgs_accept_peer(s, srv)
+    end
+    wait_available(p, n) = timedwait(() -> bytesavailable(p) >= n, 10; pollint = 0.002) == :ok
+
+    @testset "gets stream id" begin
+        _qgs_api() do c, srv
+            s, p = accepted(c, srv; bidi = false)
+            @test QGS.stream_id(p) == QGS.stream_id(s) == 2
+        end
+    end
+
+    @testset "reading" begin
+        @testset "waits until data is available" begin
+            _qgs_api() do c, srv
+                s, p = accepted(c, srv)
+                reader = Threads.@spawn read(p, 2)
+                sleep(0.01)
+                @test !istaskdone(reader)
+                write(s, UInt8[0xDE, 0xAD])
+                @test _qgs_finishes(reader, 10)
+                @test fetch(reader) == UInt8[0xDE, 0xAD]
+            end
+        end
+
+        @testset "deadlines" begin
+            @testset "returns an error when Read is called after the deadline" begin
+                _qgs_api() do c, srv
+                    s, p = accepted(c, srv)
+                    write(s, Vector{UInt8}("foobar"))
+                    @test wait_available(p, 6)
+                    QGS.set_read_deadline!(p, Int64(time_ns()) - 1_000_000_000)
+                    err = _qgs_err(() -> read(p, 6))
+                    # Even though the data is there.
+                    @test err isa UDGS.DeadlineExceededError
+                end
+            end
+
+            @testset "unblocks when the deadline is changed to the past" begin
+                _qgs_api() do c, srv
+                    s, p = accepted(c, srv)
+                    QGS.set_read_deadline!(p, _qgs_deadline(3600))
+                    reader = _qgs_spawn(() -> read(p, 6))
+                    @test !_qgs_finishes(reader, 0.1)
+                    QGS.set_read_deadline!(p, Int64(time_ns()) - 3_600_000_000_000)
+                    @test _qgs_finishes(reader, 1.0) && fetch(reader)[1] isa UDGS.DeadlineExceededError
+                end
+            end
+
+            @testset "unblocks after the deadline" begin
+                _qgs_api() do c, srv
+                    s, p = accepted(c, srv)
+                    deadline = _qgs_deadline(0.2)
+                    QGS.set_read_deadline!(p, deadline)
+                    err, t = fetch(_qgs_spawn(() -> read(p, 6)))
+                    @test err isa UDGS.DeadlineExceededError
+                    @test _qgs_near(t, deadline)
+                end
+            end
+
+            @testset "doesn't unblock if the deadline is changed before the first one expires" begin
+                _qgs_api() do c, srv
+                    s, p = accepted(c, srv)
+                    deadline1 = _qgs_deadline(0.2)
+                    deadline2 = _qgs_deadline(0.4)
+                    QGS.set_read_deadline!(p, deadline1)
+                    reader = _qgs_spawn(() -> read(p, 10))
+                    sleep(0.08)
+                    QGS.set_read_deadline!(p, deadline2)
+                    @test Int64(time_ns()) < deadline1
+                    err, t = fetch(reader)
+                    @test err isa UDGS.DeadlineExceededError
+                    @test _qgs_near(t, deadline2)
+                end
+            end
+
+            @testset "unblocks earlier, when a new deadline is set" begin
+                _qgs_api() do c, srv
+                    s, p = accepted(c, srv)
+                    deadline1 = _qgs_deadline(0.8)
+                    deadline2 = _qgs_deadline(0.2)
+                    QGS.set_read_deadline!(p, deadline1)
+                    reader = _qgs_spawn(() -> read(p, 10))
+                    sleep(0.04)
+                    QGS.set_read_deadline!(p, deadline2)
+                    err, t = fetch(reader)
+                    @test err isa UDGS.DeadlineExceededError
+                    @test _qgs_near(t, deadline2)
+                end
+            end
+
+            @testset "doesn't unblock if the deadline is removed" begin
+                _qgs_api() do c, srv
+                    s, p = accepted(c, srv)
+                    deadline = _qgs_deadline(0.2)
+                    QGS.set_read_deadline!(p, deadline)
+                    reader = _qgs_spawn(() -> read(p, 1))
+                    sleep(0.08)
+                    QGS.set_read_deadline!(p, 0)
+                    @test Int64(time_ns()) < deadline
+                    @test !_qgs_finishes(reader, 0.4)
+                    close(srv)  # closeForShutdown
+                    @test _qgs_finishes(reader, 10)
+                    @test fetch(reader)[1] isa QGS.ConnectionError
+                end
+            end
+        end
+
+        @testset "closing" begin
+            @testset "with FIN bit" begin
+                @testset "handles concurrent reads" begin
+                    _qgs_api() do c, srv
+                        s = QGS.open_stream(c; bidi = false)
+                        write(s, Vector{UInt8}("fo"))
+                        p = QGS.accept_stream(srv; deadline_ns = _qgs_deadline(10))
+                        @test read(p, 2) == Vector{UInt8}("fo")
+                        readers = [Threads.@spawn readavailable(p) for _ in 1:3]
+                        sleep(0.01)
+                        write(s, Vector{UInt8}("obar"))
+                        closewrite(s)
+                        @test all(t -> _qgs_finishes(t, 10), readers)
+                        @test sort(String.(fetch.(readers))) == ["", "", "obar"]
+                        # The stream completed once: the client may open one more.
+                        @test timedwait(() -> srv.slot.conn.peer_closed_uni == 1, 5) == :ok
+                        sleep(0.05)
+                        @test srv.slot.conn.peer_closed_uni == 1
+                    end
+                end
+            end
+        end
+
+        @testset "closing for shutdown" begin
+            @testset "immediately returns all reads" begin
+                _qgs_api() do c, srv
+                    s, p = accepted(c, srv)
+                    reader = _qgs_spawn(() -> read(p, 4))
+                    @test !_qgs_finishes(reader, 0.1)
+                    close(srv)
+                    @test _qgs_finishes(reader, 10)
+                    @test fetch(reader)[1] isa QGS.ConnectionError
+                end
+            end
+
+            @testset "errors for all following reads" begin
+                _qgs_api() do c, srv
+                    s, p = accepted(c, srv)
+                    close(srv)
+                    @test _qgs_err(() -> read(p, 1)) isa QGS.ConnectionError
+                end
+            end
+        end
+    end
+
+    @testset "stream cancellations" begin
+        @testset "canceling read" begin
+            stopped(err, s, code) = err isa QGS.StreamStoppedError && err.stream_id == QGS.stream_id(s) && err.code == code && !err.remote
+
+            @testset "unblocks Read" begin
+                _qgs_api() do c, srv
+                    s, p = accepted(c, srv)
+                    reader = _qgs_spawn(() -> read(p, 1))
+                    @test !_qgs_finishes(reader, 0.1)
+                    QGS.stop_sending!(p, 1234)
+                    @test _qgs_finishes(reader, 10)
+                    @test stopped(fetch(reader)[1], p, 1234)
+                end
+            end
+
+            @testset "doesn't allow further calls to Read" begin
+                _qgs_api() do c, srv
+                    s, p = accepted(c, srv)
+                    QGS.stop_sending!(p, 1234)
+                    @test stopped(_qgs_err(() -> read(p, 1)), p, 1234)
+                end
+            end
+
+            @testset "does nothing when CancelRead is called twice" begin
+                _qgs_api() do c, srv
+                    s, p = accepted(c, srv)
+                    QGS.stop_sending!(p, 1234)
+                    QGS.stop_sending!(p, 1234)
+                    @test stopped(_qgs_err(() -> read(p, 1)), p, 1234)
+                end
+            end
+
+            @testset "ignores cancellations after closeForShutdown" begin
+                _qgs_api() do c, srv
+                    s, p = accepted(c, srv)
+                    close(srv)
+                    @test _qgs_err(() -> read(p, 100)) isa QGS.ConnectionError
+                    @test _qgs_err(() -> QGS.stop_sending!(p, 42)) === nothing
+                    @test _qgs_err(() -> read(p, 100)) isa QGS.ConnectionError
+                end
+            end
+        end
+
+        @testset "receiving RESET_STREAM frames" begin
+            reset_err(err, s, code) = err isa QGS.StreamResetError && err.stream_id == QGS.stream_id(s) && err.code == code && err.remote
+
+            @testset "unblocks Read" begin
+                _qgs_api() do c, srv
+                    s, p = accepted(c, srv)
+                    reader = _qgs_spawn(() -> read(p, 1))
+                    @test !_qgs_finishes(reader, 0.1)
+                    QGS.reset_stream!(s, 1234)
+                    @test _qgs_finishes(reader, 10)
+                    @test reset_err(fetch(reader)[1], p, 1234)
+                end
+            end
+
+            @testset "doesn't allow further calls to Read" begin
+                _qgs_api() do c, srv
+                    s, p = accepted(c, srv)
+                    QGS.reset_stream!(s, 1234)
+                    @test reset_err(_qgs_err(() -> read(p, 1)), p, 1234)
+                    @test reset_err(_qgs_err(() -> read(p, 1)), p, 1234)
+                end
+            end
+
+            @testset "handles RESET_STREAM after CancelRead" begin
+                # The client answers STOP_SENDING with RESET_STREAM.
+                _qgs_api() do c, srv
+                    s, p = accepted(c, srv; bidi = false)
+                    id = QGS.stream_id(p)
+                    QGS.stop_sending!(p, 1234)
+                    err = _qgs_err(() -> read(p, 1))
+                    # The error indicates a local cancellation.
+                    @test err isa QGS.StreamStoppedError && !err.remote && err.code == 1234
+                    # The stream completes once the RESET_STREAM arrives, and its
+                    # stream count returns to the peer.
+                    @test timedwait(() -> lock(() -> !haskey(srv.slot.conn.streams, id), srv.ep.lock), 2) == :ok
+                    # Reads still report the local stop.
+                    err = _qgs_err(() -> read(p, 1))
+                    @test err isa QGS.StreamStoppedError && !err.remote && err.code == 1234
+                end
+            end
+        end
+    end
+end
+
+@testset "Send Stream (public API)" begin
+    accepted(c, srv; bidi = true) = (s = QGS.open_stream(c; bidi); (s, _qgs_accept_peer(s, srv)))
+    blocking_write(s) = _qgs_spawn(() -> write(s, zeros(UInt8, _QGS_BLOCKING_WRITE)))
+
+    @testset "gets stream id" begin
+        _qgs_api() do c, srv
+            @test QGS.stream_id(QGS.open_stream(c; bidi = false)) == 2
+        end
+    end
+
+    @testset "writing" begin
+        @testset "returns when given an empty slice" begin
+            _qgs_api() do c, srv
+                s = QGS.open_stream(c)
+                @test write(s, UInt8[]) == 0
+            end
+        end
+
+        @testset "deadlines" begin
+            @testset "returns an error when Write is called after the deadline" begin
+                _qgs_api() do c, srv
+                    s = QGS.open_stream(c)
+                    QGS.set_write_deadline!(s, Int64(time_ns()) - 1_000_000_000)
+                    err = _qgs_err(() -> write(s, Vector{UInt8}("foobar")))
+                    # Even though it need not wait.
+                    @test err isa UDGS.DeadlineExceededError
+                    # The FIN goes out regardless, as quic-go's Close does.
+                    @test _qgs_err(() -> closewrite(s)) === nothing
+                end
+            end
+
+            @testset "unblocks after the deadline" begin
+                _qgs_api(server_kw = _QGS_SMALL_WINDOW) do c, srv
+                    s = QGS.open_stream(c)
+                    deadline = _qgs_deadline(0.3)
+                    QGS.set_write_deadline!(s, deadline)
+                    err, t = fetch(blocking_write(s))
+                    @test err isa UDGS.DeadlineExceededError
+                    @test _qgs_near(t, deadline)
+                end
+            end
+
+            @testset "unblocks when the deadline is changed to the past" begin
+                _qgs_api(server_kw = _QGS_SMALL_WINDOW) do c, srv
+                    s = QGS.open_stream(c)
+                    QGS.set_write_deadline!(s, _qgs_deadline(3600))
+                    writer = blocking_write(s)
+                    @test !_qgs_finishes(writer, 0.2)
+                    QGS.set_write_deadline!(s, Int64(time_ns()) - 3_600_000_000_000)
+                    @test _qgs_finishes(writer, 1.0) && fetch(writer)[1] isa UDGS.DeadlineExceededError
+                end
+            end
+
+            @testset "doesn't pop any data after the deadline expired" begin
+                _qgs_api(server_kw = _QGS_SMALL_WINDOW) do c, srv
+                    s = QGS.open_stream(c)
+                    QGS.set_write_deadline!(s, _qgs_deadline(0.2))
+                    err, _ = fetch(blocking_write(s))
+                    @test err isa UDGS.DeadlineExceededError
+                    # What the write did not get into the send buffer is never sent.
+                    taken() = lock(() -> QGS._send_end(c.slot.conn.streams[QGS.stream_id(s)].send), c.ep.lock)
+                    before = taken()
+                    @test before < _QGS_BLOCKING_WRITE
+                    sleep(0.2)
+                    @test taken() == before
+                end
+            end
+
+            @testset "doesn't unblock if the deadline is changed before the first one expires" begin
+                _qgs_api(server_kw = _QGS_SMALL_WINDOW) do c, srv
+                    s = QGS.open_stream(c)
+                    deadline1 = _qgs_deadline(0.2)
+                    deadline2 = _qgs_deadline(0.4)
+                    QGS.set_write_deadline!(s, deadline1)
+                    writer = blocking_write(s)
+                    sleep(0.08)
+                    QGS.set_write_deadline!(s, deadline2)
+                    @test Int64(time_ns()) < deadline1
+                    err, t = fetch(writer)
+                    @test err isa UDGS.DeadlineExceededError
+                    @test _qgs_near(t, deadline2)
+                end
+            end
+
+            @testset "unblocks earlier, when a new deadline is set" begin
+                _qgs_api(server_kw = _QGS_SMALL_WINDOW) do c, srv
+                    s = QGS.open_stream(c)
+                    deadline1 = _qgs_deadline(0.8)
+                    deadline2 = _qgs_deadline(0.2)
+                    QGS.set_write_deadline!(s, deadline1)
+                    writer = blocking_write(s)
+                    sleep(0.04)
+                    QGS.set_write_deadline!(s, deadline2)
+                    err, t = fetch(writer)
+                    @test err isa UDGS.DeadlineExceededError
+                    @test _qgs_near(t, deadline2)
+                end
+            end
+
+            @testset "doesn't unblock if the deadline is removed" begin
+                _qgs_api(server_kw = _QGS_SMALL_WINDOW) do c, srv
+                    s = QGS.open_stream(c)
+                    deadline = _qgs_deadline(0.2)
+                    QGS.set_write_deadline!(s, deadline)
+                    writer = blocking_write(s)
+                    sleep(0.08)
+                    QGS.set_write_deadline!(s, 0)
+                    @test Int64(time_ns()) < deadline
+                    @test !_qgs_finishes(writer, 0.4)
+                    close(c)  # closeForShutdown
+                    @test _qgs_finishes(writer, 10)
+                    @test fetch(writer)[1] isa QGS.ConnectionError
+                end
+            end
+        end
+
+        @testset "closing for shutdown" begin
+            @testset "returns errors when the stream is cancelled" begin
+                _qgs_api() do c, srv
+                    s = QGS.open_stream(c)
+                    close(c)
+                    @test _qgs_err(() -> write(s, Vector{UInt8}("foo"))) isa QGS.ConnectionError
+                end
+            end
+        end
+    end
+
+    @testset "stream cancellations" begin
+        @testset "canceling writing" begin
+            local_reset(err, s, code) = err isa QGS.StreamResetError && err.stream_id == QGS.stream_id(s) && err.code == code && !err.remote
+
+            @testset "unblocks Write" begin
+                _qgs_api(server_kw = _QGS_SMALL_WINDOW) do c, srv
+                    s = QGS.open_stream(c)
+                    writer = blocking_write(s)
+                    @test !_qgs_finishes(writer, 0.2)
+                    QGS.reset_stream!(s, 1234)
+                    @test _qgs_finishes(writer, 10)
+                    @test local_reset(fetch(writer)[1], s, 1234)
+                end
+            end
+
+            @testset "doesn't allow further calls to Write" begin
+                _qgs_api() do c, srv
+                    s = QGS.open_stream(c)
+                    QGS.reset_stream!(s, 1234)
+                    @test local_reset(_qgs_err(() -> write(s, Vector{UInt8}("foobar"))), s, 1234)
+                end
+            end
+        end
+
+        @testset "receiving STOP_SENDING frames" begin
+            remote_stop(err, s, code) = err isa QGS.StreamStoppedError && err.stream_id == QGS.stream_id(s) && err.code == code && err.remote
+            stop_seen(c, s) = timedwait(() -> lock(() -> QGS._stream_stop_code(c.slot.conn, QGS.stream_id(s)) != QGS._NO_CODE, c.ep.lock), 10) == :ok
+
+            @testset "queues a RESET_STREAM frames, and copies the error code from the STOP_SENDING frame" begin
+                # A unidirectional stream: once the RESET_STREAM is acknowledged
+                # nothing else keeps it.
+                _qgs_api() do c, srv
+                    s, p = accepted(c, srv; bidi = false)
+                    id = QGS.stream_id(s)
+                    QGS.stop_sending!(p, 101)
+                    reset_acked() = lock(c.ep.lock) do
+                        st = get(c.slot.conn.streams, id, nothing)
+                        st !== nothing && st.reset_acked
+                    end
+                    @test timedwait(reset_acked, 5) == :ok
+                    # Kept until the application has seen the cancellation.
+                    err = _qgs_err(() -> write(s, Vector{UInt8}("foobar")))
+                    @test remote_stop(err, s, 101)
+                    @test lock(() -> !haskey(c.slot.conn.streams, id), c.ep.lock)
+                end
+            end
+
+            @testset "unblocks Write" begin
+                _qgs_api(server_kw = _QGS_SMALL_WINDOW) do c, srv
+                    s = QGS.open_stream(c)
+                    writer = blocking_write(s)
+                    p = QGS.accept_stream(srv; deadline_ns = _qgs_deadline(10))
+                    @test !istaskdone(writer)
+                    QGS.stop_sending!(p, 123)
+                    @test _qgs_finishes(writer, 10)
+                    @test remote_stop(fetch(writer)[1], s, 123)
+                end
+            end
+
+            @testset "doesn't allow further calls to Write" begin
+                _qgs_api() do c, srv
+                    s, p = accepted(c, srv)
+                    QGS.stop_sending!(p, 123)
+                    @test stop_seen(c, s)
+                    @test remote_stop(_qgs_err(() -> write(s, Vector{UInt8}("foobar"))), s, 123)
+                end
+            end
+
+            @testset "handles Close after STOP_SENDING" begin
+                _qgs_api() do c, srv
+                    s, p = accepted(c, srv)
+                    QGS.stop_sending!(p, 123)
+                    @test stop_seen(c, s)
+                    @test _qgs_err(() -> close(s)) === nothing
+                end
+            end
+
+            @testset "ignores cancellations after closeForShutdown" begin
+                _qgs_api() do c, srv
+                    s = QGS.open_stream(c)
+                    close(c)
+                    @test _qgs_err(() -> write(s, Vector{UInt8}("hello"))) isa QGS.ConnectionError
+                    @test _qgs_err(() -> QGS.reset_stream!(s, 42)) === nothing
+                    @test _qgs_err(() -> write(s, Vector{UInt8}("hello"))) isa QGS.ConnectionError
+                end
+            end
+        end
+    end
+end
+
+@testset "Stream (public API)" begin
+    @testset "gets stream id" begin
+        _qgs_api() do c, srv
+            @test QGS.stream_id(QGS.open_stream(c)) == 0
+        end
+    end
+
+    @testset "deadlines" begin
+        # SetDeadline sets both deadlines.
+        set_deadline!(s, t) = (QGS.set_read_deadline!(s, t); QGS.set_write_deadline!(s, t))
+
+        @testset "sets a write deadline, when SetDeadline is called" begin
+            _qgs_api() do c, srv
+                s = QGS.open_stream(c)
+                set_deadline!(s, Int64(time_ns()) - 1_000_000_000)
+                @test _qgs_err(() -> write(s, Vector{UInt8}("foobar"))) isa UDGS.DeadlineExceededError
+            end
+        end
+
+        @testset "sets a read deadline, when SetDeadline is called" begin
+            _qgs_api() do c, srv
+                s = QGS.open_stream(c)
+                p = _qgs_accept_peer(s, srv)
+                write(s, Vector{UInt8}("foobar"))
+                @test timedwait(() -> bytesavailable(p) >= 6, 10) == :ok
+                set_deadline!(p, Int64(time_ns()) - 1_000_000_000)
+                @test _qgs_err(() -> read(p, 6)) isa UDGS.DeadlineExceededError
+            end
+        end
+    end
+end
+
+@testset "Streams Map (public API)" begin
+    @testset "closes" begin
+        for persp in (:server, :client)
+            @testset "$persp" begin
+                _qgs_api() do c, srv
+                    conn = persp == :client ? c : srv
+                    close(conn)
+                    @test _qgs_err(() -> QGS.open_stream(conn)) isa QGS.ConnectionError
+                    @test _qgs_err(() -> QGS.open_stream(conn; bidi = false)) isa QGS.ConnectionError
+                    @test _qgs_err(() -> QGS.accept_stream(conn)) isa QGS.ConnectionError
+                end
+            end
+        end
+    end
+end
+
+@testset "Streams Map (incoming, public API)" begin
+    @testset "blocks AcceptStream until a new stream is available" begin
+        _qgs_api() do c, srv
+            acceptor = Threads.@spawn QGS.accept_stream(srv)
+            @test !_qgs_finishes(acceptor, 0.1)
+            s = QGS.open_stream(c; bidi = false)
+            write(s, UInt8[0x01])
+            @test _qgs_finishes(acceptor, 10)
+            @test QGS.stream_id(fetch(acceptor)) == QGS.stream_id(s)
+        end
+    end
+
+    @testset "unblocks AcceptStream when the context is canceled" begin
+        _qgs_api() do c, srv
+            @test _qgs_err(() -> QGS.accept_stream(srv; deadline_ns = _qgs_deadline(0.2))) isa UDGS.DeadlineExceededError
+        end
+    end
+
+    @testset "unblocks AcceptStream when it is closed" begin
+        _qgs_api() do c, srv
+            acceptor = _qgs_spawn(() -> QGS.accept_stream(srv))
+            @test !_qgs_finishes(acceptor, 0.1)
+            close(srv)
+            @test _qgs_finishes(acceptor, 10)
+            @test fetch(acceptor)[1] isa QGS.ConnectionError
+        end
+    end
+
+    @testset "errors AcceptStream immediately if it is closed" begin
+        _qgs_api() do c, srv
+            close(srv)
+            @test _qgs_err(() -> QGS.accept_stream(srv)) isa QGS.ConnectionError
+        end
+    end
+
+    @testset "closes all streams when CloseWithError is called" begin
+        _qgs_api() do c, srv
+            p1 = _qgs_accept_peer(QGS.open_stream(c; bidi = false), srv)
+            p2 = _qgs_accept_peer(QGS.open_stream(c; bidi = false), srv)
+            close(srv)
+            @test _qgs_err(() -> read(p1, 1)) isa QGS.ConnectionError
+            @test _qgs_err(() -> read(p2, 1)) isa QGS.ConnectionError
+        end
+    end
+end
+
+@testset "Streams Map (outgoing, public API)" begin
+    # Ends stream `s` both ways, so the server raises the client's stream limit.
+    function release!(s, srv)
+        closewrite(s)
+        p = QGS.accept_stream(srv; deadline_ns = _qgs_deadline(10))
+        @test QGS.stream_id(p) == QGS.stream_id(s)
+        read(p)
+        closewrite(p)
+        read(s)
+        return nothing
+    end
+    opener(c; kw...) = Threads.@spawn QGS.open_stream(c; kw...)
+    limit(n) = (; server_kw = (; max_streams_bidi = n))
+
+    @testset "no stream ID limit" begin
+        @testset "closes all streams when CloseWithError is called" begin
+            _qgs_api() do c, srv
+                s1 = QGS.open_stream(c)
+                s2 = QGS.open_stream(c)
+                close(c)
+                @test _qgs_err(() -> write(s1, UInt8[0x01])) isa QGS.ConnectionError
+                @test _qgs_err(() -> read(s2, 1)) isa QGS.ConnectionError
+            end
+        end
+    end
+
+    @testset "with stream ID limits" begin
+        @testset "returns immediately when called with a canceled context" begin
+            _qgs_api(; limit(0)...) do c, srv
+                @test _qgs_err(() -> QGS.open_stream(c; deadline_ns = Int64(time_ns()) - 1)) isa UDGS.DeadlineExceededError
+            end
+        end
+
+        @testset "blocks until a stream can be opened synchronously" begin
+            _qgs_api(; limit(1)...) do c, srv
+                s1 = QGS.open_stream(c)
+                t = opener(c)
+                @test !_qgs_finishes(t, 0.1)
+                release!(s1, srv)
+                @test _qgs_finishes(t, 10)
+                @test QGS.stream_id(fetch(t)) == 4
+            end
+        end
+
+        @testset "unblocks when the context is canceled" begin
+            _qgs_api(; limit(1)...) do c, srv
+                s1 = QGS.open_stream(c)
+                @test _qgs_err(() -> QGS.open_stream(c; deadline_ns = _qgs_deadline(0.2))) isa UDGS.DeadlineExceededError
+                release!(s1, srv)
+                # The next stream opened is still the next number.
+                @test QGS.stream_id(QGS.open_stream(c; deadline_ns = _qgs_deadline(10))) == 4
+            end
+        end
+
+        @testset "opens streams in the right order" begin
+            _qgs_api(; limit(1)...) do c, srv
+                s1 = QGS.open_stream(c)
+                t1 = opener(c)
+                sleep(0.05)
+                t2 = opener(c)
+                sleep(0.05)
+                release!(s1, srv)
+                @test timedwait(() -> istaskdone(t1) || istaskdone(t2), 10) == :ok
+                first_done, other = istaskdone(t1) ? (t1, t2) : (t2, t1)
+                @test !_qgs_finishes(other, 0.1)
+                release!(fetch(first_done), srv)
+                @test _qgs_finishes(other, 10)
+                @test QGS.stream_id(fetch(t1)) == 4 && QGS.stream_id(fetch(t2)) == 8
+            end
+        end
+
+        @testset "opens streams in the right order, when one of the contexts is canceled" begin
+            _qgs_api(; limit(1)...) do c, srv
+                s1 = QGS.open_stream(c)
+                t1 = opener(c)
+                sleep(0.05)
+                t2 = _qgs_spawn(() -> QGS.open_stream(c; deadline_ns = _qgs_deadline(0.2)))
+                sleep(0.05)
+                t3 = opener(c)
+                @test fetch(t2)[1] isa UDGS.DeadlineExceededError
+                release!(s1, srv)
+                @test timedwait(() -> istaskdone(t1) || istaskdone(t3), 10) == :ok
+                first_done, other = istaskdone(t1) ? (t1, t3) : (t3, t1)
+                release!(fetch(first_done), srv)
+                @test _qgs_finishes(other, 10)
+                @test QGS.stream_id(fetch(t1)) == 4 && QGS.stream_id(fetch(t3)) == 8
+            end
+        end
+
+        @testset "unblocks multiple OpenStreamSync calls at the same time" begin
+            _qgs_api(; limit(2)...) do c, srv
+                s1 = QGS.open_stream(c)
+                s2 = QGS.open_stream(c)
+                # Each task returns its stream or its exception.
+                attempt() = Threads.@spawn try
+                    QGS.open_stream(c)
+                catch ex
+                    ex
+                end
+                t1 = attempt()
+                t2 = attempt()
+                sleep(0.05)
+                t3 = attempt()
+                sleep(0.05)
+                release!(s1, srv)
+                release!(s2, srv)
+                tasks = (t1, t2, t3)
+                @test timedwait(() -> count(istaskdone, tasks) >= 2, 10) == :ok
+                sleep(0.1)
+                opened = filter(istaskdone, collect(tasks))
+                @test length(opened) == 2
+                @test sort([QGS.stream_id(fetch(t)) for t in opened]) == [8, 12]
+                @test istaskdone(t1) && istaskdone(t2)
+                close(c)
+                @test all(t -> _qgs_finishes(t, 10), tasks)
+                @test count(t -> fetch(t) isa QGS.ConnectionError, tasks) == 1
+            end
+        end
+
+        @testset "returns an error for OpenStream while an OpenStreamSync call is blocking" begin
+            _qgs_api(; limit(1)...) do c, srv
+                s1 = QGS.open_stream(c)
+                sync = opener(c)
+                @test !_qgs_finishes(sync, 0.05)
+                # OpenStream is an attempt that never waits; it fails while the
+                # limit allows nothing.
+                @test _qgs_err(() -> QGS.open_stream(c; deadline_ns = 1)) isa UDGS.DeadlineExceededError
+                # The limit rises by one, as when MAX_STREAMS arrives, and
+                # OpenStream is tried before the woken OpenStreamSync runs.
+                err = lock(c.ep.lock) do
+                    c.slot.conn.peer_max_streams_bidi += 1
+                    QGS._wake!(c.slot, false)
+                    _qgs_err(() -> QGS.open_stream(c; deadline_ns = 1))
+                end
+                # OpenStream fails while an OpenStreamSync call is queued, so
+                # the new stream goes to the caller that waited.
+                @test err isa UDGS.DeadlineExceededError
+                @test _qgs_finishes(sync, 10)
+                @test QGS.stream_id(fetch(sync)) == 4
+            end
+        end
+
+        @testset "stops opening synchronously when it is closed" begin
+            _qgs_api(; limit(0)...) do c, srv
+                t = _qgs_spawn(() -> QGS.open_stream(c))
+                @test !_qgs_finishes(t, 0.1)
+                close(c)
+                @test _qgs_finishes(t, 10)
+                @test fetch(t)[1] isa QGS.ConnectionError
+            end
+        end
     end
 end
 end

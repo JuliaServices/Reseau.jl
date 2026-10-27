@@ -608,6 +608,84 @@ function _quic_trim_connection!()::Nothing
     return nothing
 end
 
+# The public QUIC API over loopback UDP: a listener and a connection driven by
+# their receive tasks, with streams used as IO from another task.
+function _quic_trim_api_server(listener::Reseau.QUIC.Listener)::Int
+    QP = Reseau.QUIC
+    conn = QP.accept(listener; deadline_ns = Int64(time_ns()) + 20_000_000_000)
+    echoed = 0
+    try
+        s = QP.accept_stream(conn)
+        data = read(s)
+        write(s, data)
+        closewrite(s)
+        echoed += length(data)
+        u = QP.accept_stream(conn)
+        QP.isbidi(u) && error("QUIC trim API expected a unidirectional stream")
+        echoed += length(read(u))
+        r = QP.accept_stream(conn)
+        QP.reset_stream!(r, 0x10c)
+        QP.accept_stream(conn)
+    catch err
+        err isa QP.ConnectionError || rethrow()
+        # Only the client's application close ends the connection.
+        e = err::QP.ConnectionError
+        (e.remote && e.app && e.code == 0x100) || return -1
+    end
+    return echoed
+end
+
+function _quic_trim_public_api!()::Nothing
+    QP = Reseau.QUIC
+    server_config = TL.Config(verify_peer = false, cert_file = _TLS_CERT_PATH, key_file = _TLS_KEY_PATH, alpn_protocols = ["h3"])
+    listener = QP.listen(Reseau.UDP.loopback_addr(0), server_config; max_streams_bidi = 4)
+    try
+        # The scheduler calls a task's body dynamically; `--trim` on Julia
+        # 1.12 keeps it only with a static call edge, as Reseau's own tasks
+        # have (`HostResolvers._spawn_task_body`).
+        server_body = @noinline () -> _quic_trim_api_server(listener)
+        Reseau.HostResolvers._TRIM_TASK_CALL_EDGE[] && server_body()
+        server_task = Task(server_body)
+        server_task.sticky = false
+        schedule(server_task)
+        addr = QP.local_addr(listener)::Reseau.UDP.SocketAddrV4
+        client_config = TL.Config(verify_peer = false, server_name = "localhost", alpn_protocols = ["h3"])
+        conn = QP.connect(addr, client_config; deadline_ns = Int64(time_ns()) + 20_000_000_000)
+        QP.alpn_protocol(conn) == "h3" || error("QUIC trim API ALPN mismatch")
+        s = QP.open_stream(conn)
+        payload = rand(UInt8, 200_000)
+        write(s, payload)
+        closewrite(s)
+        QP.set_read_deadline!(s, Int64(time_ns()) + 20_000_000_000)
+        buf = Vector{UInt8}(undef, 1024)
+        got = UInt8[]
+        while (n = readbytes!(s, buf, length(buf); all = false)) > 0
+            append!(got, view(buf, 1:n))
+        end
+        got == payload || error("QUIC trim API echo mismatch")
+        eof(s) || error("QUIC trim API expected the end of the stream")
+        u = QP.open_stream(conn; bidi = false)
+        write(u, "one way")
+        closewrite(u)
+        r = QP.open_stream(conn)
+        write(r, UInt8[0x01])
+        reset_seen = try
+            read(r)
+            false
+        catch err
+            err isa QP.StreamResetError || rethrow()
+            (err::QP.StreamResetError).code == 0x10c
+        end
+        reset_seen || error("QUIC trim API expected a reset")
+        QP.stop_sending!(r, 0x10c)
+        close(conn; code = 0x100, reason = "done")
+        fetch(server_task)::Int == length(payload) + 7 || error("QUIC trim API server mismatch")
+    finally
+        close(listener)
+    end
+    return nothing
+end
+
 # Compiles every packet protection and wire format path: AES-128-GCM Initial
 # keys on a long header, ChaCha20-Poly1305 keys after a key update on a short
 # header, and building and parsing Retry and Version Negotiation packets.
@@ -636,6 +714,7 @@ function @main(args::Vector{String})::Cint
     _run_quic_packet_protection_trim!()
     _quic_trim_frames!()
     _quic_trim_connection!()
+    _quic_trim_public_api!()
     return 0
 end
 

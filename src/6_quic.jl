@@ -1,16 +1,17 @@
 """
     QUIC
 
-QUIC transport (RFC 9000/9001/9002), the transport for HTTP/3. So far it
-holds the wire format and a sans-I/O connection core, with streams, flow
-control, loss recovery, and congestion control, driven by datagrams and a
-clock its caller supplies. The TLS handshake for QUIC lives in
-`TLS.QUICConn`. Not exported: use it as `Reseau.QUIC`.
+QUIC transport (RFC 9000/9001/9002), the transport for HTTP/3. `connect`
+and `listen`/`accept` give a `Connection`, whose streams (`open_stream`,
+`accept_stream`) are `IO`. Connections have flow control, loss recovery, and
+congestion control, and interoperate with quic-go. The TLS handshake for QUIC
+lives in `TLS.QUICConn`. Not exported: use it as `Reseau.QUIC`.
 """
 module QUIC
 
 using Random
-using ..Reseau: TLS
+using ..Reseau: TLS, UDP, IOPoll, HostResolvers
+using ..Reseau.IOPoll: _monotonic_ns
 using ..Reseau.TLS:
     _HASH_SHA256,
     _LIBCRYPTO_PATH,
@@ -44,5 +45,6 @@ include("quic/stream_state.jl")
 include("quic/conn_ids.jl")
 include("quic/connection.jl")
 include("quic/streams.jl")
+include("quic/api.jl")
 
 end

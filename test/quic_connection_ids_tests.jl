@@ -3,14 +3,15 @@ using Reseau
 
 # Connection IDs and what hangs off them (RFC 9000): Retry (Section
 # 17.2.5), stateless resets (Section 10.3), and the NEW_CONNECTION_ID and
-# RETIRE_CONNECTION_ID frames (Sections 5.1, 19.15, 19.16), with connections
-# driven in memory.
+# RETIRE_CONNECTION_ID frames (Sections 5.1, 19.15, 19.16). Connections are
+# driven in memory first, then through the public API over loopback UDP.
 # quic_go_conn_ids_tests.jl ports quic-go's unit tests of the connection ID
 # bookkeeping itself.
 
 @isdefined(_QcnHarness) || include("quic_harness.jl")
 
 const QCI = Reseau.QUIC
+const UDCI = Reseau.UDP
 
 # The first packet of a datagram.
 _qci_header(dgram) = first(QCI._datagram_packets(dgram, 1, length(dgram), QCI._LOCAL_CID_LEN))
@@ -139,6 +140,57 @@ _qci_settle!(h) = _qcn_run!(h; done = h -> false, max_time = h.now + 1_000_000_0
         h3, _, _, _ = _qci_retried_harness(; server_retry_scid = nothing)
         @test !_qcn_run!(h3; max_time = h3.now + 5_000_000_000)
         @test h3.client.error !== nothing && h3.client.error.code == QCI._TRANSPORT_PARAMETER_ERROR
+    end
+
+    @testset "Retry tokens" begin
+        key = rand(UInt8, 32)
+        ip = UInt8[127, 0, 0, 1]
+        odcid = rand(UInt8, 8)
+        rscid = rand(UInt8, 8)
+        now = Int64(50_000_000_000)
+        token = QCI._retry_token(key, now, ip, odcid, rscid)
+        @test QCI._open_retry_token(key, token, ip, rscid, now + 1) == odcid
+        @test QCI._open_retry_token(key, token, ip, rscid, now + QCI._RETRY_TOKEN_MAX_AGE_NS) == odcid
+        # Expired, from the future, for another address or Retry, under
+        # another key, altered, or cut short.
+        @test QCI._open_retry_token(key, token, ip, rscid, now + QCI._RETRY_TOKEN_MAX_AGE_NS + 1) === nothing
+        @test QCI._open_retry_token(key, token, ip, rscid, now - 1) === nothing
+        @test QCI._open_retry_token(key, token, UInt8[127, 0, 0, 2], rscid, now) === nothing
+        @test QCI._open_retry_token(key, token, ip, rand(UInt8, 8), now) === nothing
+        @test QCI._open_retry_token(rand(UInt8, 32), token, ip, rscid, now) === nothing
+        for i in eachindex(token)
+            bad = copy(token)
+            bad[i] ⊻= 0x40
+            QCI._open_retry_token(key, bad, ip, rscid, now) === nothing || @test false
+        end
+        @test QCI._open_retry_token(key, token[1:(end - 1)], ip, rscid, now) === nothing
+        @test QCI._open_retry_token(key, UInt8[], ip, rscid, now) === nothing
+        # Whether a token is the listener's own decides between a Retry (a
+        # token it did not make, such as another server's NEW_TOKEN token) and
+        # INVALID_TOKEN (one it made that no longer holds), as in quic-go.
+        @test QCI._retry_token_ours(key, token)
+        @test !QCI._retry_token_ours(rand(UInt8, 32), token)
+        @test !QCI._retry_token_ours(key, rand(UInt8, length(token)))
+        @test !QCI._retry_token_ours(key, token[1:(end - 1)])
+        bad = copy(token)
+        bad[2] ⊻= 0x01
+        @test !QCI._retry_token_ours(key, bad)
+        bad = copy(token)
+        bad[end] ⊻= 0x01
+        @test QCI._retry_token_ours(key, bad)
+        @test QCI._open_retry_token(key, bad, ip, rscid, now) === nothing
+    end
+
+    @testset "an invalid Retry token is answered with INVALID_TOKEN" begin
+        # quic-go server_test.go "sends an INVALID_TOKEN error, if an invalid
+        # retry token is received": the client sees the server close the
+        # connection.
+        client = QCI._client_connection(_qcn_client_config(), _QCN_START)
+        dgram = QCI._next_datagram!(client, _QCN_START)
+        close_dgram = QCI._invalid_token_close(dgram, _qci_header(dgram))
+        QCI._receive_datagram!(client, close_dgram, _QCN_START)
+        @test client.state == QCI._ConnState.Draining
+        @test client.peer_error.code == QCI._INVALID_TOKEN
     end
 
     @testset "connection IDs are issued, used, and retired after the handshake" begin
@@ -320,5 +372,128 @@ _qci_settle!(h) = _qcn_run!(h; done = h -> false, max_time = h.now + 1_000_000_0
         end
         # Without a key they are random.
         @test QCI._reset_token(nothing, server.local_cid) != QCI._reset_token(nothing, server.local_cid)
+    end
+end
+
+const QAC = Reseau.QUIC
+const TLAC = Reseau.TLS
+
+_qac_deadline(seconds::Real = 30) = Int64(time_ns()) + round(Int64, seconds * 1e9)
+_qac_server_config() = TLAC.Config(verify_peer = false, cert_file = _QCN_CERT, key_file = _QCN_KEY, alpn_protocols = ["reseau-cid"])
+_qac_client_config() = TLAC.Config(verify_peer = false, server_name = "localhost", alpn_protocols = ["reseau-cid"])
+_qac_state(f, c::QAC.Connection) = lock(() -> f(c.slot.conn), c.ep.lock)
+
+# One request on a new stream: the client sends `msg`, the server echoes it.
+function _qac_echo(client::QAC.Connection, server::QAC.Connection, msg::String)
+    s = QAC.open_stream(client; deadline_ns = _qac_deadline())
+    QAC.set_read_deadline!(s, _qac_deadline())
+    write(s, msg)
+    closewrite(s)
+    peer = QAC.accept_stream(server; deadline_ns = _qac_deadline())
+    write(peer, read(peer))
+    closewrite(peer)
+    return String(read(s))
+end
+
+function _qac_pair(; kw...)
+    listener = QAC.listen(UDCI.loopback_addr(0), _qac_server_config(); kw...)
+    port = QAC.local_addr(listener).port
+    accepted = Threads.@spawn QAC.accept(listener; deadline_ns = _qac_deadline())
+    client = QAC.connect(UDCI.loopback_addr(port), _qac_client_config(); deadline_ns = _qac_deadline())
+    return listener, client, fetch(accepted), port
+end
+
+# Ends a listener's endpoint without a word to its peers, as if its process died.
+function _qac_kill!(listener::QAC.Listener)
+    ep = listener.ep
+    lock(ep.lock) do
+        ep.accepting = false
+        for slot in ep.slots
+            slot.conn.state = QAC._ConnState.Closed
+            slot.dirty = true
+        end
+        QAC._set_socket_deadline!(ep, Int64(1))
+    end
+    return QAC._wait_endpoint_done(ep, _qac_deadline(10))
+end
+
+@testset "QUIC API: Retry, stateless resets, connection IDs" begin
+    @testset "a listener that verifies source addresses sends clients a Retry" begin
+        listener, client, server, _ = _qac_pair(; verify_source_address = true)
+        try
+            @test _qac_echo(client, server, "hello") == "hello"
+            rscid = _qac_state(c -> c.retry_scid, client)
+            @test rscid !== nothing
+            @test _qac_state(c -> c.retry_scid, server) == rscid
+            @test _qac_state(c -> c.peer_params.retry_source_connection_id, client) == rscid
+        finally
+            close(client)
+            close(server)
+            close(listener)
+        end
+    end
+
+    @testset "connection IDs route to their connection as they are issued and retired" begin
+        listener, client, server, _ = _qac_pair()
+        try
+            @test _qac_echo(client, server, "hello") == "hello"
+            ep = listener.ep
+            lock(ep.lock) do
+                conn = server.slot.conn
+                # Every connection ID the client may use reaches the connection,
+                # and the handshake's, which the client retired, no longer does.
+                @test conn.peer_cids.active_seq >= 1
+                @test all(e -> get(ep.routes, e.cid, nothing) === server.slot, conn.local_cids.active)
+                @test !haskey(ep.routes, conn.local_cid)
+            end
+            # The client's endpoint likewise, for the server's switch.
+            cep = client.ep
+            lock(cep.lock) do
+                conn = client.slot.conn
+                @test all(e -> get(cep.routes, e.cid, nothing) === client.slot, conn.local_cids.active)
+            end
+            @test _qac_echo(client, server, "again") == "again"
+        finally
+            close(client)
+            close(server)
+        end
+        # Once the connection is gone, so are its routes.
+        close(listener)
+        @test QAC._wait_endpoint_done(listener.ep, _qac_deadline(10))
+        @test isempty(listener.ep.routes)
+    end
+
+    @testset "a restarted listener with the same key resets old connections" begin
+        key = rand(UInt8, 32)
+        listener, client, server, port = _qac_pair(; stateless_reset_key = key)
+        listener2 = nothing
+        try
+            @test _qac_echo(client, server, "hello") == "hello"
+            @test _qac_kill!(listener)
+            listener2 = QAC.listen(UDCI.loopback_addr(port), _qac_server_config(); stateless_reset_key = key)
+            started = time_ns()
+            err = try
+                s = QAC.open_stream(client; deadline_ns = _qac_deadline())
+                QAC.set_read_deadline!(s, _qac_deadline())
+                write(s, "again")
+                closewrite(s)
+                read(s)
+                nothing
+            catch ex
+                ex
+            end
+            elapsed = (time_ns() - started) / 1e9
+            @test err isa QAC.ConnectionError
+            @test err.remote && err.reason == "stateless reset"
+            @test occursin("stateless reset", sprint(showerror, err))
+            # Well before the 30 s idle timeout.
+            @test elapsed < 5
+            @test !isopen(client)
+        finally
+            close(client)
+            listener2 === nothing || close(listener2)
+        end
+        # A stateless reset key is 32 bytes, as quic-go's.
+        @test_throws ArgumentError QAC.listen(UDCI.loopback_addr(0), _qac_server_config(); stateless_reset_key = rand(UInt8, 16))
     end
 end

@@ -3,7 +3,8 @@
 
 Root module for Reseau's networking transport stack.
 
-The primary public entrypoints are `TCP`, `UDP`, `TLS`, and `Reseau.Unix`.
+The primary public entrypoints are `TCP`, `UDP`, `TLS`, `Reseau.Unix`, and
+`Reseau.QUIC`.
 """
 module Reseau
 
