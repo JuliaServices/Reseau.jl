@@ -1680,6 +1680,15 @@ function _close_datagram!(conn::_Connection, now::Int64)::Union{Nothing, Vector{
     end
     isempty(packets) && return nothing
     has_initial && !conn.is_server && _pad_last_packet!(buf, packets, _MAX_DATAGRAM_SIZE)
+    if length(buf) > conn.max_datagram_size
+        # Too large to send, as an Initial carrying a huge Retry token can
+        # be: nothing goes out, as in quic-go since #5937.
+        for p in packets
+            conn.spaces[p.space].next_pn -= 1
+        end
+        conn.close_pending = false
+        return nothing
+    end
     if length(buf) > _send_budget(conn)
         # Over the anti-amplification limit: try again once the peer sends
         # more, without using up packet numbers.

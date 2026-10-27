@@ -366,6 +366,29 @@ using Reseau
         @test _qcn_run!(h; done = h -> h.client.state == QCN._ConnState.Closed && h.server.state == QCN._ConnState.Closed)
     end
 
+    # quic-go packet_packer_test.go, TestPackOversizedInitialPacket (#5937):
+    # a packet too large for a datagram, here an Initial with a Retry token of
+    # MaxPacketBufferSize, is not built, whatever it would carry.
+    @testset "rejects an oversized Initial packet: $kind" for kind in ("coalesced", "connection close", "PTO probe")
+        client = QCN._client_connection(_qcn_client_config(), _QCN_START)
+        client.retry_token = zeros(UInt8, QCN._PMTU_DEFAULT_CEILING)
+        initial = client.spaces[QCN._INITIAL_SPACE]
+        # Only what quic-go's test packs goes out: not the ClientHello.
+        empty!(initial.crypto_send.pending)
+        if kind == "coalesced"
+            # An ACK for packets 1 to 10.
+            push!(initial.received, Int64(1):Int64(10))
+            initial.ack_pending = true
+            initial.ack_deadline = _QCN_START
+        elseif kind == "connection close"
+            QCN._close_connection!(client, QCN._PROTOCOL_VIOLATION, "", _QCN_START; app = false)
+        else
+            initial.probes = 1
+        end
+        @test QCN._next_datagram!(client, _QCN_START) === nothing
+        @test initial.next_pn == 0
+    end
+
     @testset "a closing endpoint answers more packets with CONNECTION_CLOSE" begin
         h = _QcnHarness()
         @test _qcn_run!(h)
