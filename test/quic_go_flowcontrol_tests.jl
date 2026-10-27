@@ -85,10 +85,10 @@ function _qgf_set_rtt!(conn, rtt::Integer)
 end
 
 # A STREAM frame from the peer carrying bytes [offset, offset + len).
-function _qgf_frame!(conn, offset::Integer, len::Integer = 0; fin::Bool = false, id::UInt64 = _QGF_PEER_STREAM)
+function _qgf_frame!(conn, offset::Integer, len::Integer = 0; fin::Bool = false, id::UInt64 = _QGF_PEER_STREAM, now::Integer = 0)
     buf = fill(0x61, len)
     frame = QGF._StreamFrame(id, UInt64(offset), 1:len, fin)
-    return QGF._on_frame!(conn, conn.spaces[QGF._APPLICATION_SPACE], QGF._APPLICATION_SPACE, buf, frame, Int64(0))
+    return QGF._on_frame!(conn, conn.spaces[QGF._APPLICATION_SPACE], QGF._APPLICATION_SPACE, buf, frame, Int64(now))
 end
 
 # UpdateHighestReceived(offset, final)
@@ -209,13 +209,10 @@ _qgf_receive_window(conn, level) = level === :stream ? _qgf_stream(conn).recv_ma
 # The base controller's bytesRead, and its addBytesRead(n), at a level: only
 # that level's count, unlike AddBytesRead above, which reads at both.
 _qgf_bytes_read(conn, level) = level === :stream ? _qgf_stream(conn).recv.read_offset : conn.data_consumed
-function _qgf_add_bytes_read!(conn, level, n::Integer, now::Integer = _QGF_NOW)
+function _qgf_add_bytes_read!(conn, level, n::Integer)
     if level === :stream
-        s = _qgf_stream(conn)
-        s.recv_window = QGF._first_read_epoch(s.recv_window, s.recv.read_offset, Int64(now))
-        s.recv.read_offset += n
+        _qgf_stream(conn).recv.read_offset += n
     else
-        conn.recv_window = QGF._first_read_epoch(conn.recv_window, conn.data_consumed, Int64(now))
         conn.data_consumed += n
     end
     return nothing
@@ -766,6 +763,51 @@ const _QGF_WINDOW_UPDATE_THRESHOLD = 0.25  # protocol.WindowUpdateThreshold
                     @test _qgf_stream_update!(conn) == 0
                 end
             end
+        end
+
+        # quic-go v0.64.1 flow_controller_stream_test.go, TestStreamWindowAutoTuning:
+        # since #4730 the first auto-tuning epoch starts when the first frame
+        # arrives, not at the first read.
+        @testset "TestStreamWindowAutoTuning" begin
+            conn = _qgf_conn(;
+                max_data = 150, max_connection_receive_window = 350,
+                max_stream_data = 100, max_stream_receive_window = 399,
+            )
+            _qgf_set_rtt!(conn, 1000 * _QGF_MS)  # the RTT is 1 second
+            now = _QGF_NOW
+            @test _qgf_frame!(conn, 0, 100; now) === nothing
+
+            # data consumption is too slow, window size is not increased
+            now += 2500 * _QGF_MS
+            _qgf_read!(conn, 51; now)
+            # one initial stream window size added
+            @test _qgf_stream_update!(conn) == 51 + 100
+            # one initial connection window size added
+            @test _qgf_conn_update!(conn) == 51 + 150
+
+            # data consumption is fast enough, window size is increased
+            now += 2000 * _QGF_MS
+            _qgf_read!(conn, 51; now)
+            # stream window size doubled to 200 bytes
+            @test _qgf_stream_update!(conn) == 102 + 2 * 100
+            # The connection window is now increased as well, by 200 bytes * a
+            # connection factor of 1.5: 300 bytes.
+            # Differs from quic-go: the connection's update is computed as the
+            # bytes are read, which is before the stream's window grows, so it
+            # still uses the old window; the larger one applies from the next.
+            @test conn.recv_window.size == 300
+            @test _qgf_conn_update!(conn) == 102 + 150
+
+            # data consumption is fast enough, window size is increased
+            now += 2000 * _QGF_MS
+            _qgf_read!(conn, 101; now)
+            # stream window size increased again, but bumps into its maximum value
+            @test _qgf_stream_update!(conn) == 203 + 399
+            # the connection window is also increased, but it bumps into its
+            # maximum value (Differs from quic-go: as above, the update uses
+            # the window from before).
+            @test conn.recv_window.size == 350
+            @test _qgf_conn_update!(conn) == 203 + 300
         end
 
         @testset "sending data" begin

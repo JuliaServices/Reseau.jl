@@ -100,13 +100,27 @@ function _autotune(conn::_Connection, w::_RecvWindow, read::Int64, max_size::Int
     return _RecvWindow(size, now, read)
 end
 
-# The first byte read starts the first epoch, as if a window update had just
-# been sent, so the first update can already grow the window.
-_first_read_epoch(w::_RecvWindow, read::Int64, now::Int64)::_RecvWindow =
-    read == 0 ? _RecvWindow(w.size, now, Int64(0)) : w
+# The first data received starts the first epoch, as if a window update had
+# just been sent, so the first update can already grow the window. As in
+# quic-go since #4730, it starts when data arrives, not when the application
+# first reads: data that waited to be read, out of order or unread, would
+# otherwise look as if it came faster than it did.
+_first_receive_epoch(w::_RecvWindow, received::Int64, now::Int64)::_RecvWindow =
+    received == 0 ? _RecvWindow(w.size, now, Int64(0)) : w
+
+# Data on `s` beyond `before`, the highest offset received until now, counts
+# toward the connection's flow-control limit.
+function _count_received!(conn::_Connection, s::_Stream, before::Int64, now::Int64)::Nothing
+    n = (s.recv::_StreamReceiveBuffer).max_received - before
+    n > 0 || return nothing
+    s.recv_window = _first_receive_epoch(s.recv_window, before, now)
+    conn.recv_window = _first_receive_epoch(conn.recv_window, conn.data_received, now)
+    conn.data_received += n
+    return nothing
+end
 
 function _consume!(conn::_Connection, n::Int64, now::Int64)::Nothing
-    w = _first_read_epoch(conn.recv_window, conn.data_consumed, now)
+    w = conn.recv_window
     conn.data_consumed += n
     if _window_update_due(conn.local_max_data - conn.data_consumed, w.size)
         w = _autotune(conn, w, conn.data_consumed, conn.limits.max_connection_receive_window, now)
@@ -296,10 +310,8 @@ function _stream_read_into!(
         _maybe_free_stream!(conn, s)
         return 0, true, s.peer_reset_code
     end
-    read_before = rb.read_offset
     n = _recv_read_into!(rb, dst, doff, max_len)
     if n > 0
-        s.recv_window = _first_read_epoch(s.recv_window, read_before, now)
         _consume!(conn, Int64(n), now)
         _update_stream_window!(conn, s, now)
     end
@@ -407,7 +419,7 @@ function _on_frame!(conn::_Connection, space::_PacketSpace, idx::Int, buf::Vecto
         reason = code == _FINAL_SIZE_ERROR ? "STREAM data contradicts the final size" : "too many gaps in received data"
         return _TransportError(code, UInt64(0x08), reason)
     end
-    conn.data_received += rb.max_received - before
+    _count_received!(conn, s, before, now)
     _abandon_receive!(conn, s, was_abandoned, now)
     _discard_unwanted!(conn, s, now)
     s.recv_done && _maybe_free_stream!(conn, s)
@@ -427,7 +439,7 @@ function _on_frame!(conn::_Connection, space::_PacketSpace, idx::Int, buf::Vecto
     was_abandoned = _recv_abandoned(s)
     code = _recv_set_final_size!(rb, final_size)
     code === nothing || return _TransportError(code, UInt64(0x04), "RESET_STREAM final size contradicts data received")
-    conn.data_received += rb.max_received - before
+    _count_received!(conn, s, before, now)
     s.peer_reset_code == _NO_CODE || return nothing
     s.peer_reset_code = frame.error_code
     s.max_stream_data_pending = false
