@@ -306,6 +306,26 @@ function _send_payload!(conn::Conn, data::AbstractVector{UInt8}, dest)::Int
     return _send_payload!(conn, Vector{UInt8}(data), dest)
 end
 
+@inline _segments_dest(addr::SocketAddrV4) = (Ref(_to_sockaddr(addr)), sizeof(SocketOps.SockAddrIn))
+@inline _segments_dest(addr::SocketAddrV6) = (Ref(_to_sockaddr(addr)), sizeof(SocketOps.SockAddrIn6))
+
+# Linux only: sends `nbytes` of `buf` as datagrams of `segment_size` bytes,
+# the last perhaps shorter, with one system call (UDP generic segmentation
+# offload), to the connected peer when `addr` is `nothing`. Throws
+# `SystemError` when segmentation is unavailable; nothing was sent then.
+function _send_segments!(conn::Conn, buf::Vector{UInt8}, nbytes::Int, segment_size::Int, addr::Union{Nothing, SocketAddr})::Nothing
+    0 <= nbytes <= length(buf) || throw(ArgumentError("nbytes exceeds the buffer"))
+    if addr === nothing
+        _is_connected(conn) || throw(ArgumentError("sending without an address requires a connected UDP socket"))
+        GC.@preserve buf IOPoll.sendmsg_segments_ptr!(conn.fd.pfd, pointer(buf), nbytes, buf, nothing, 0, segment_size)
+    else
+        _is_connected(conn) && throw(ArgumentError("sending to an address on a connected UDP socket"))
+        dest, destlen = _segments_dest(_coerce_family(addr, conn.fd.family))
+        GC.@preserve buf IOPoll.sendmsg_segments_ptr!(conn.fd.pfd, pointer(buf), nbytes, buf, dest, destlen, segment_size)
+    end
+    return nothing
+end
+
 """
     send(conn::Conn, data) -> Nothing
 
@@ -368,6 +388,49 @@ function _try_recvfrom!(conn::Conn, buf::Vector{UInt8})::Tuple{Int, Union{Nothin
     n < 0 && return -1, nothing
     truncated && throw(TruncatedDatagramError(n))
     return n, _peer_endpoint(peer)
+end
+
+# Whether the kernel segments UDP sends (UDP_SEGMENT): as quic-go's
+# isGSOEnabled, kernel 5 or later and the socket option known. Before 4.18
+# the control message is ignored and a batch goes out as one datagram.
+function _gso_supported(conn::Conn)::Bool
+    @static if IOPoll._UDP_OFFLOAD
+        _kernel_major() >= 5 || return false
+        try
+            SocketOps.get_sockopt_int(conn.fd.pfd.sysfd, SocketOps.SOL_UDP, SocketOps.UDP_SEGMENT)
+            return true
+        catch
+            return false
+        end
+    else
+        return false
+    end
+end
+
+# Linux only: lets the kernel coalesce runs of datagrams from one peer into
+# one receive (UDP generic receive offload); read them with
+# `_recv_segments!`. Returns whether the option took effect.
+function _enable_gro!(conn::Conn)::Bool
+    @static if IOPoll._UDP_OFFLOAD
+        try
+            SocketOps.set_sockopt_int(conn.fd.pfd.sysfd, SocketOps.SOL_UDP, SocketOps.UDP_GRO, 1)
+            return true
+        catch
+            return false
+        end
+    else
+        return false
+    end
+end
+
+# Receives into `buf`: the byte count, the sender, and the size of each
+# datagram when the kernel coalesced several (0 for a single datagram). With
+# `wait = false`, returns `(-1, nothing, 0)` when nothing is queued.
+@inline function _recv_segments!(conn::Conn, buf::Vector{UInt8}, wait::Bool)::Tuple{Int, Union{Nothing, SocketEndpoint}, Int}
+    n, peer, segment, truncated = GC.@preserve buf IOPoll.recvmsg_segments_ptr!(conn.fd.pfd, pointer(buf), length(buf), buf, wait)
+    n < 0 && return -1, nothing, 0
+    truncated && throw(TruncatedDatagramError(n))
+    return n, _peer_endpoint(peer), segment
 end
 
 # Path MTU options: linux/in.h and linux/in6.h, Darwin's and FreeBSD's

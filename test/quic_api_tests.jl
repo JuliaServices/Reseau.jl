@@ -202,6 +202,26 @@ _qa_locked(f, ep) = lock(f, ep.lock)
         end
     end
 
+    @testset "a large transfer with one send per datagram" begin
+        # Platforms without UDP segmentation offload, or a kernel that turns
+        # it down, send datagrams one at a time.
+        listener, client, server = _qa_pair()
+        try
+            lock(() -> (client.ep.gso = false), client.ep.lock)
+            lock(() -> (server.ep.gso = false), server.ep.lock)
+            echo = _qa_echo_server(server)
+            s = QA.open_stream(client)
+            data = rand(UInt8, 4 * 1024 * 1024)
+            writer = Threads.@spawn (write(s, data); closewrite(s))
+            @test read(s) == data
+            wait(writer)
+            close(client)
+            wait(echo)
+        finally
+            _qa_close_all(listener, client, server)
+        end
+    end
+
     @testset "path MTU discovery finds each side's datagram size" begin
         # A connected socket's route MTU sets the client's ceiling (loopback's
         # is large); a listener cannot ask, so it stays at the default.

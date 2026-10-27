@@ -105,18 +105,19 @@ throws `UDP.DeadlineExceededError`.
 
 ## Performance
 
-Datagrams go one per system call. Congestion control is CUBIC. Datagrams
-start at 1200 bytes, and path MTU discovery raises them to what the path
-carries: by default up to the route's MTU where the kernel reports it
-(connected client sockets on Linux, up to 9000 bytes) and up to 1452 bytes
-otherwise. Pass `max_datagram_size` to `connect` or `listen` to set that
-ceiling, for example on a jumbo-frame network. Discovery needs Don't
-Fragment, so datagrams stay at 1200 bytes where it cannot be set: on macOS
-before 11, and for a listener on the IPv6 wildcard address, which takes
-IPv4 traffic too, on macOS before 15 and on FreeBSD; listen on an IPv4 or a
-specific IPv6 address there instead. Sockets ask for 7 MiB buffers; raise
-`net.core.rmem_max` and `net.core.wmem_max` on Linux to let the kernel
-grant them.
+On Linux, datagrams leave in batches through UDP segmentation offload and
+arrive in batches through receive offload; elsewhere they go one per system
+call. Congestion control is CUBIC. Datagrams start at 1200 bytes, and path
+MTU discovery raises them to what the path carries: by default up to the
+route's MTU where the kernel reports it (connected client sockets on Linux,
+up to 9000 bytes) and up to 1452 bytes otherwise. Pass `max_datagram_size` to
+`connect` or `listen` to set that ceiling, for example on a jumbo-frame
+network. Discovery needs Don't Fragment, so datagrams stay at 1200 bytes
+where it cannot be set: on macOS before 11, and for a listener on the IPv6
+wildcard address, which takes IPv4 traffic too, on macOS before 15 and on
+FreeBSD; listen on an IPv4 or a specific IPv6 address there instead.
+Sockets ask for 7 MiB buffers; raise `net.core.rmem_max` and
+`net.core.wmem_max` on Linux to let the kernel grant them.
 
 Flow control starts each connection with the receive windows `max_data` (4
 MiB) and `max_stream_data` (1 MiB per stream), and grows them as quic-go

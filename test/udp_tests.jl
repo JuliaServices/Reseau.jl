@@ -504,6 +504,63 @@ end
     @test_throws Exception UDP._try_recvfrom!(receiver, Vector{UInt8}(undef, 8))
 end
 
+@static if Sys.islinux()
+@testset "UDP segmentation offload sends one buffer as many datagrams" begin
+    receiver = UDP.listen(UDP.loopback_addr(0))
+    connected = UDP.connect(UDP.local_addr(receiver)::UDP.SocketAddrV4)
+    unconnected = UDP.listen(UDP.loopback_addr(0))
+    try
+        # quic-go's isGSOEnabled: kernel 5 or later, and UDP_SEGMENT known.
+        @test UDP._gso_supported(connected) == (UDP._kernel_major() >= 5)
+        payload = UInt8[UInt8(i % 251) for i in 1:350]
+        buf = vcat(payload, zeros(UInt8, 50))  # bytes past `nbytes` are not sent
+        for (sock, addr) in ((connected, nothing), (unconnected, UDP.local_addr(receiver)))
+            UDP._send_segments!(sock, buf, 350, 100, addr)
+            got = Vector{UInt8}[]
+            for _ in 1:4
+                d, _ = UDP.recvfrom(receiver)
+                push!(got, d)
+            end
+            @test got == [payload[1:100], payload[101:200], payload[201:300], payload[301:350]]
+        end
+        @test_throws ArgumentError UDP._send_segments!(unconnected, buf, 350, 100, nothing)
+    finally
+        close(connected)
+        close(unconnected)
+        close(receiver)
+    end
+end
+end
+
+@static if Sys.islinux()
+@testset "UDP receive offload hands back runs of datagrams with their size" begin
+    receiver = UDP.listen(UDP.loopback_addr(0))
+    sender = UDP.connect(UDP.local_addr(receiver)::UDP.SocketAddrV4)
+    try
+        @test UDP._enable_gro!(receiver)
+        buf = Vector{UInt8}(undef, 65535)
+        @test UDP._recv_segments!(receiver, buf, false) == (-1, nothing, 0)
+        payload = UInt8[UInt8(i % 251) for i in 1:350]
+        UDP._send_segments!(sender, payload, 350, 100, nothing)
+        # Whether the kernel coalesces them or not, splitting each receive at
+        # its segment size gives back the datagrams sent.
+        got = Vector{UInt8}[]
+        while length(got) < 4
+            n, from, segment = UDP._recv_segments!(receiver, buf, true)
+            @test from == UDP.local_addr(sender)
+            segment == 0 && (segment = n)
+            for off in 0:segment:(n - 1)
+                push!(got, buf[(off + 1):min(off + segment, n)])
+            end
+        end
+        @test got == [payload[1:100], payload[101:200], payload[201:300], payload[301:350]]
+    finally
+        close(sender)
+        close(receiver)
+    end
+end
+end
+
 @testset "UDP don't-fragment and path MTU" begin
     (Sys.islinux() || Sys.isapple()) && @test UDP._kernel_major() > 0
     # macOS before 11 ignores Don't Fragment.

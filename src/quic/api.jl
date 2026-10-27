@@ -139,6 +139,10 @@ mutable struct _Endpoint
     accept_cond::Threads.Condition
     accepting::Bool
     done::Bool
+    # Whether datagrams go out in batches through UDP segmentation offload,
+    # and the buffer they are gathered in.
+    gso::Bool
+    send_buf::Vector{UInt8}
     # The largest datagram its connections may probe for.
     pmtu_ceiling::Int
     # A listener's connections still handshaking (not yet announced), and
@@ -158,7 +162,7 @@ function _Endpoint(sock::UDP.Conn, is_server::Bool, config::Union{Nothing, TLS.C
     return _Endpoint(
         sock, lk, is_server, config, limits, _ConnSlot[], Dict{Vector{UInt8}, _ConnSlot}(),
         typemax(Int64), Int64[], _ConnSlot[], Threads.Condition(lk), is_server, false,
-        _MAX_DATAGRAM_SIZE,
+        UDP._gso_supported(sock), Vector{UInt8}(undef, _GSO_MAX_BYTES), _MAX_DATAGRAM_SIZE,
         0, _MAX_HANDSHAKES, false, UInt8[], nothing,
     )
 end
@@ -294,6 +298,14 @@ const _MAX_ACCEPT_QUEUE = 32
 # the Initials of further ones; their clients send them again.
 const _MAX_HANDSHAKES = 128
 
+# At most this many datagrams, and bytes, go out in one segmented send.
+const _GSO_MAX_SEGMENTS = 64
+const _GSO_MAX_BYTES = 65000
+
+# errno values meaning the kernel or device cannot segment UDP (Linux): EIO
+# when the device lacks checksum offload, as in quic-go, or no support at all.
+const _GSO_UNSUPPORTED = (Int32(Base.Libc.EIO), Int32(Base.Libc.ENOSYS), Int32(92), Int32(95))
+
 # errno values that lose a datagram but leave the socket usable: ICMP errors,
 # which a connected socket reports on a later call (an unconnected one, as
 # quic-go uses, never sees them), and transient shortages.
@@ -326,6 +338,45 @@ function _refuse_unanswered!(ep::_Endpoint)::Nothing
     return nothing
 end
 
+# Sends `nbytes` of `ep.send_buf`, datagrams of `segment` bytes with a shorter
+# last one, to the slot's peer. Where segmentation turns out to be
+# unavailable, the endpoint stops using it and sends them one by one. Returns
+# whether the slot is still usable.
+function _send_gathered!(ep::_Endpoint, slot::_ConnSlot, nbytes::Int, segment::Int)::Bool
+    buf = ep.send_buf
+    try
+        UDP._send_segments!(ep.sock, buf, nbytes, segment, slot.peer)
+        return true
+    catch ex
+        if ex isa SystemError && ex.errnum == Base.Libc.EMSGSIZE
+            # The local route no longer carries datagrams this large; loss
+            # recovery resends them at the minimum size.
+            _pmtu_black_hole!(slot.conn)
+            return true
+        end
+        _refused(ex) && _refuse_unanswered!(slot) && return false
+        _transient_socket_error(ex) && return true  # lost, as on the network
+        errno = ex isa SystemError ? Int32(ex.errnum) : Int32(0)
+        # EINVAL means the segments are larger than the route now takes:
+        # sent one by one, they get EMSGSIZE, which shrinks the datagram
+        # size. At the smallest size it cannot mean that, so segmentation
+        # itself is failing.
+        if errno in _GSO_UNSUPPORTED || (errno == Int32(Base.Libc.EINVAL) && segment <= _MAX_DATAGRAM_SIZE)
+            ep.gso = false
+        elseif errno != Int32(Base.Libc.EINVAL)
+            _fail_slot!(slot, ex)
+            return false
+        end
+    end
+    off = 0
+    while off < nbytes
+        len = min(segment, nbytes - off)
+        _send_one!(ep, slot, buf[(off + 1):(off + len)]) || return false
+        off += len
+    end
+    return true
+end
+
 function _send_one!(ep::_Endpoint, slot::_ConnSlot, dgram::Vector{UInt8})::Bool
     peer = slot.peer
     try
@@ -347,8 +398,48 @@ function _send_one!(ep::_Endpoint, slot::_ConnSlot, dgram::Vector{UInt8})::Bool
     end
 end
 
-# Sends whatever the connection has to send.
+# Sends whatever the connection has to send. With segmentation offload, runs
+# of equal-sized datagrams (a shorter one ends a run) go out in one system
+# call each.
 function _flush!(ep::_Endpoint, slot::_ConnSlot, now::Int64)::Nothing
+    ep.gso || return _flush_each!(ep, slot, now)
+    buf = ep.send_buf
+    nbytes = 0
+    segment = 0
+    count = 0
+    while (dgram = _build_datagram!(slot.conn, now)) !== nothing
+        len = length(dgram)
+        if len > slot.conn.max_datagram_size
+            # A path MTU probe goes out on its own.
+            if count > 0
+                _send_gathered!(ep, slot, nbytes, segment) || return nothing
+                nbytes = 0
+                count = 0
+            end
+            _send_one!(ep, slot, dgram) || return nothing
+            continue
+        end
+        if count > 0 && (len > segment || count == _GSO_MAX_SEGMENTS || nbytes + len > length(buf))
+            _send_gathered!(ep, slot, nbytes, segment) || return nothing
+            nbytes = 0
+            count = 0
+        end
+        count == 0 && (segment = len)
+        copyto!(buf, nbytes + 1, dgram, 1, len)
+        nbytes += len
+        count += 1
+        if len < segment
+            _send_gathered!(ep, slot, nbytes, segment) || return nothing
+            nbytes = 0
+            count = 0
+        end
+        ep.gso || return _flush_each!(ep, slot, now)
+    end
+    count > 0 && _send_gathered!(ep, slot, nbytes, segment)
+    return nothing
+end
+
+function _flush_each!(ep::_Endpoint, slot::_ConnSlot, now::Int64)::Nothing
     while (dgram = _build_datagram!(slot.conn, now)) !== nothing
         _send_one!(ep, slot, dgram) || return nothing
     end
@@ -713,6 +804,19 @@ end
 # The most datagrams taken from the socket before connections are serviced.
 const _RECV_BATCH = 64
 
+# Routes the datagrams in `buf[1:n]`: one, or a run of `segment`-byte ones
+# the kernel coalesced (UDP generic receive offload).
+function _route_received!(ep::_Endpoint, buf::Vector{UInt8}, n::Int, segment::Int, from::Union{Nothing, UDP.SocketEndpoint}, now::Int64)::Nothing
+    segment = segment == 0 ? n : segment
+    off = 0
+    while off < n
+        len = min(segment, n - off)
+        _route_datagram!(ep, buf, off + 1, off + len, from, now)
+        off += len
+    end
+    return nothing
+end
+
 function _fail_all!(ep::_Endpoint, @nospecialize(ex))::Nothing
     lock(ep.lock)
     try
@@ -768,8 +872,9 @@ function _run_endpoint!(ep::_Endpoint)::Nothing
             end
             n = 0
             from = nothing
+            segment = 0
             try
-                n, from = UDP.recvfrom!(ep.sock, buf)
+                n, from, segment = UDP._recv_segments!(ep.sock, buf, true)
             catch ex
                 if ex isa UDP.DeadlineExceededError
                     # Let woken waiters run before the next round.
@@ -798,10 +903,10 @@ function _run_endpoint!(ep::_Endpoint)::Nothing
             lock(ep.lock)
             try
                 now = _monotonic_ns()
-                _route_datagram!(ep, buf, 1, n, from, now)
+                _route_received!(ep, buf, n, segment, from, now)
                 for _ in 2:_RECV_BATCH
-                    n, from = try
-                        UDP._try_recvfrom!(ep.sock, buf)
+                    n, from, segment = try
+                        UDP._recv_segments!(ep.sock, buf, false)
                     catch ex
                         _refused(ex) && _refuse_unanswered!(ep)
                         (ex isa UDP.TruncatedDatagramError || _transient_socket_error(ex)) && continue
@@ -809,7 +914,7 @@ function _run_endpoint!(ep::_Endpoint)::Nothing
                         break
                     end
                     n < 0 && break
-                    _route_datagram!(ep, buf, 1, n, from, now)
+                    _route_received!(ep, buf, n, segment, from, now)
                 end
             finally
                 unlock(ep.lock)
@@ -876,6 +981,7 @@ function _configure_socket!(sock::UDP.Conn, max_datagram_size::Integer)::Int
         catch
         end
     end
+    UDP._enable_gro!(sock)
     UDP._set_dont_fragment!(sock) || return _MAX_DATAGRAM_SIZE
     max_datagram_size > 0 && return clamp(Int(max_datagram_size), _MAX_DATAGRAM_SIZE, 65527)
     mtu = UDP._path_mtu(sock)
