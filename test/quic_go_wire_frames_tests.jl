@@ -39,6 +39,8 @@ using Reseau
 const QGWF = Reseau.QUIC
 const QGWFT = QGWF._PacketType
 
+@isdefined(_QcnHarness) || include("quic_harness.jl")
+
 _qgwf_v(v::Integer) = (b = UInt8[]; QGWF._append_varint!(b, UInt64(v)); b)
 _qgwf_b(s::AbstractString) = Vector{UInt8}(codeunits(s))
 _qgwf_r(a::Integer, b::Integer) = UInt64(a):UInt64(b)
@@ -90,6 +92,13 @@ _qgwf_acks(buf, ack, pn) = any(r -> UInt64(pn) in r, QGWF._ack_ranges(buf, ack))
 # quic-go's default ack_delay_exponent and AckFrame.Append's scaling of a delay.
 const _QGWF_ACK_DELAY_EXPONENT = 3
 _qgwf_delay_field(ms::Integer) = UInt64(ms * 1000) >> _QGWF_ACK_DELAY_EXPONENT
+
+# ACK Delay in nanoseconds as the connection computes it from the peer's exponent.
+function _qgwf_ack_delay_ns(delay::UInt64, exponent::Integer)
+    conn = QGWF._client_connection(_qcn_client_config(), Int64(0))
+    conn.peer_params = QGWF._TransportParameters(ack_delay_exponent = UInt64(exponent))
+    return QGWF._ack_delay_ns(conn, delay)
+end
 
 const _QGWF_ACK = 0x02
 const _QGWF_ACK_ECN = 0x03
@@ -144,6 +153,30 @@ const _QGWF_ACK_ECN = 0x03
         @test f.largest == 100
         @test f.range_count > 0
         @test _qgwf_ranges(buf, f) == [_qgwf_r(100, 100), _qgwf_r(98, 98), _qgwf_r(94, 95)]
+    end
+
+    @testset "TestParseACKUseAckDelayExponent" begin
+        delay_ms = 1 << 10
+        b = _qgwf_enc(buf -> QGWF._append_ack_frame!(buf, [_qgwf_r(1, 1)], _qgwf_delay_field(delay_ms)))
+        frames, result = _qgwf_decode(b)
+        @test result.error === nothing && length(frames) == 1
+        for i in 0:7
+            @test _qgwf_ack_delay_ns(frames[1].delay, _QGWF_ACK_DELAY_EXPONENT + i) == Int64(delay_ms) * 1_000_000 * (1 << i)
+        end
+    end
+
+    @testset "TestParseACKHandleDelayTimeOverflow" begin
+        data = vcat(_qgwf_v(100), _qgwf_v(typemax(UInt64) ÷ 5), _qgwf_v(0), _qgwf_v(0))
+        ok, _, f = _qgwf_one(_QGWF_ACK, data)
+        @test ok
+        ns = _qgwf_ack_delay_ns(f.delay, _QGWF_ACK_DELAY_EXPONENT)
+        @test ns > 0
+        # Differs from quic-go: it saturates an overflowing ACK Delay to the
+        # largest time.Duration (~292 years). We substitute the peer's
+        # max_ack_delay (25 ms by default): RTT estimation subtracts the delay,
+        # so either way an absurd value must not reach it, and max_ack_delay
+        # is what RFC 9002 Section 5.3 caps a confirmed connection's delay at.
+        @test ns == 25_000_000
     end
 
     @testset "TestParseACKErrorOnEOF" begin
@@ -221,6 +254,29 @@ const _QGWF_ACK_ECN = 0x03
         @test ok
         @test _qgwf_ranges(b, f) == ranges
         @test f.range_count > 0
+    end
+
+    @testset "TestWriteACKLimitMaxSize" begin
+        # quic-go's AckFrame.Append drops ranges to stay within MaxAckFrameSize
+        # (1000 bytes). Our encoder writes what it is given; the connection
+        # bounds the ranges it keeps with _keep_largest_ranges!.
+        max_ack_frame_size = 1000
+        num_ranges = 1000
+        received = QGWF._RangeSet()
+        for i in 1:num_ranges
+            push!(received, Int64(2i):Int64(2i))
+        end
+        QGWF._keep_largest_ranges!(received, QGWF._MAX_ACK_RANGES)
+        ok, b, f = _qgwf_ack_roundtrip(QGWF._descending_ranges(received))
+        @test ok
+        @test length(b) <= max_ack_frame_size
+        # Differs from quic-go: it packs the frame up to just under
+        # MaxAckFrameSize. We keep at most _MAX_ACK_RANGES (32) ranges, the
+        # most recent, so the frame is far smaller; older ranges matter
+        # little, since a sender declares those packets lost long before.
+        @test f.range_count + 1 == QGWF._MAX_ACK_RANGES
+        @test f.range_count > 0
+        @test f.range_count + 1 < num_ranges
     end
 
     @testset "TestAckRangeValidator" begin
@@ -833,6 +889,12 @@ const _QGWF_ACK_ECN = 0x03
         @test ok
         @test f isa QGWF._AckFrame
         @test f.largest == 0x13
+    end
+
+    @testset "TestFrameParsingUsesCustomAckDelayExponentFor1RTTPackets" begin
+        ok, _, f = _qgwf_unpack(buf -> QGWF._append_ack_frame!(buf, [_qgwf_r(1, 1)], _qgwf_delay_field(1000)))
+        @test ok
+        @test _qgwf_ack_delay_ns(f.delay, _QGWF_ACK_DELAY_EXPONENT + 2) == Int64(4) * 1_000_000_000
     end
 
     @testset "TestFrameParsingUsesDefaultAckDelayExponentForNon1RTTPackets" begin

@@ -492,6 +492,122 @@ function _quic_trim_frames!()::Nothing
     return nothing
 end
 
+# Moves datagrams both ways until neither side sends, then fires timers due
+# within 100 ms, until the next is further off. Returns the advanced clock.
+function _quic_trim_settle!(client::Reseau.QUIC._Connection, server::Reseau.QUIC._Connection, now::Int64)::Int64
+    QP = Reseau.QUIC
+    for _ in 1:10_000
+        moved = false
+        while (d = QP._next_datagram!(client, now)) !== nothing
+            QP._receive_datagram!(server, d, now)
+            moved = true
+        end
+        while (d = QP._next_datagram!(server, now)) !== nothing
+            QP._receive_datagram!(client, d, now)
+            moved = true
+        end
+        moved && continue
+        t = typemax(Int64)
+        for conn in (client, server)
+            nt = QP._next_timeout(conn)
+            nt === nothing || (t = min(t, nt))
+        end
+        t - now > 100_000_000 && return now
+        now = max(now, t)
+        for conn in (client, server)
+            nt = QP._next_timeout(conn)
+            nt !== nothing && nt <= now && QP._handle_timeout!(conn, now)
+        end
+    end
+    error("QUIC trim connections did not settle")
+end
+
+# Streams in both directions, STOP_SENDING and RESET_STREAM, a key update,
+# and an application close, between in-memory connections.
+function _quic_trim_streams!(client::Reseau.QUIC._Connection, server::Reseau.QUIC._Connection, now::Int64)::Nothing
+    QP = Reseau.QUIC
+    data = rand(UInt8, 50_000)
+    bidi = QP._open_stream!(client)::UInt64
+    uni = QP._open_stream!(client; bidi = false)::UInt64
+    QP._stream_write!(client, bidi, data; fin = true)
+    QP._stream_write!(client, uni, data; fin = true)
+    now = _quic_trim_settle!(client, server, now)
+    QP._accept_stream!(server) == bidi || error("QUIC trim server did not accept the bidirectional stream")
+    QP._accept_stream!(server) == uni || error("QUIC trim server did not accept the unidirectional stream")
+    for id in (bidi, uni)
+        r = QP._stream_read!(server, id)
+        (r.data == data && r.fin) || error("QUIC trim server read the wrong data")
+    end
+    QP._stream_write!(server, bidi, data; fin = true)
+    now = _quic_trim_settle!(client, server, now)
+    r = QP._stream_read!(client, bidi)
+    (r.data == data && r.fin) || error("QUIC trim client read the wrong echo")
+
+    stopped = QP._open_stream!(client)::UInt64
+    reset = QP._open_stream!(client)::UInt64
+    for id in (stopped, reset)
+        QP._stream_write!(client, id, data)
+    end
+    now = _quic_trim_settle!(client, server, now)
+    QP._stream_stop_sending!(server, stopped, UInt64(1))
+    QP._stream_reset!(client, reset, UInt64(2))
+    now = _quic_trim_settle!(client, server, now)
+    QP._stream_stop_code(client, stopped) == 1 || error("QUIC trim STOP_SENDING was not received")
+    for (id, code) in ((stopped, UInt64(1)), (reset, UInt64(2)))
+        QP._accept_stream!(server)
+        r = QP._stream_read!(server, id)
+        while !r.fin
+            r = QP._stream_read!(server, id)
+        end
+        r.reset_code == code || error("QUIC trim reset code mismatch")
+    end
+
+    # The transfers above already made the automatic first key update.
+    updates = client.key_updates
+    QP._initiate_key_update!(client) || error("QUIC trim key update was refused")
+    last_id = QP._open_stream!(client)::UInt64
+    QP._stream_write!(client, last_id, UInt8[0x2a]; fin = true)
+    now = _quic_trim_settle!(client, server, now)
+    QP._accept_stream!(server) == last_id || error("QUIC trim stream after the key update was not accepted")
+    QP._stream_read!(server, last_id).data == UInt8[0x2a] || error("QUIC trim data after the key update mismatch")
+    (client.key_updates == updates + 1 && server.key_updates == client.key_updates && server.key_phase == client.key_phase) ||
+        error("QUIC trim server did not follow the key update")
+
+    QP._close_connection!(client, UInt64(0), "done", now)
+    now = _quic_trim_settle!(client, server, now)
+    err = server.peer_error
+    (err !== nothing && err.app) || error("QUIC trim application close was not received")
+    return nothing
+end
+
+# A QUIC connection in memory, through streams and closing.
+function _quic_trim_connection!()::Nothing
+    QP = Reseau.QUIC
+    client_config = TL.Config(verify_peer = false, server_name = "localhost", alpn_protocols = ["h3"])
+    server_config = TL.Config(verify_peer = false, cert_file = _TLS_CERT_PATH, key_file = _TLS_KEY_PATH, alpn_protocols = ["h3"])
+    now = Int64(time_ns())
+    client = QP._client_connection(client_config, now)
+    first_dgram = QP._next_datagram!(client, now)::Vector{UInt8}
+    header = QP._parse_packet(first_dgram, 1, length(first_dgram), QP._LOCAL_CID_LEN)::QP._PacketHeader
+    server = QP._accept_connection(server_config, first_dgram, header, now)::QP._Connection
+    QP._receive_datagram!(server, first_dgram, now)
+    for _ in 1:50
+        moved = false
+        while (d = QP._next_datagram!(server, now)) !== nothing
+            QP._receive_datagram!(client, d, now)
+            moved = true
+        end
+        while (d = QP._next_datagram!(client, now)) !== nothing
+            QP._receive_datagram!(server, d, now)
+            moved = true
+        end
+        moved || break
+    end
+    (QP._handshake_confirmed(client) && QP._handshake_confirmed(server)) || error("QUIC trim in-memory handshake did not confirm")
+    _quic_trim_streams!(client, server, _quic_trim_settle!(client, server, now))
+    return nothing
+end
+
 # Compiles every packet protection and wire format path: AES-128-GCM Initial
 # keys on a long header, ChaCha20-Poly1305 keys after a key update on a short
 # header, and building and parsing Retry and Version Negotiation packets.
@@ -519,6 +635,7 @@ function @main(args::Vector{String})::Cint
     _run_quic_trim!()
     _run_quic_packet_protection_trim!()
     _quic_trim_frames!()
+    _quic_trim_connection!()
     return 0
 end
 

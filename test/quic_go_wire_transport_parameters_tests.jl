@@ -5,8 +5,11 @@ using Reseau
 # (github.com/quic-go/quic-go@v0.48.2/internal/wire). Testset names are the Go
 # test names. quic-go's TransportParameters.Marshal maps to
 # `_encode_transport_parameters`; Unmarshal(data, perspective) maps to
-# `_decode_transport_parameters(data; from_server)`. Every quic-go error here
-# is a TRANSPORT_PARAMETER_ERROR; we check that code rather than the message.
+# `_decode_transport_parameters(data; from_server)` plus, for the checks quic-go
+# makes in Unmarshal but we make once the handshake hands the parameters over
+# (missing original_destination_connection_id / initial_source_connection_id),
+# `_check_peer_transport_parameters`. Every quic-go error here is a
+# TRANSPORT_PARAMETER_ERROR; we check that code rather than the message.
 #
 # Not ported (N/A):
 # - TestTransportParametersStringRepresentation,
@@ -20,10 +23,14 @@ using Reseau
 
 const QGWP = Reseau.QUIC
 
+@isdefined(_QcnHarness) || include("quic_harness.jl")
+
 _qgwp_v(v::Integer) = (b = UInt8[]; QGWP._append_varint!(b, UInt64(v)); b)
 _qgwp_b(s::AbstractString) = Vector{UInt8}(codeunits(s))
 _qgwp_param(id::Integer, value::AbstractVector{UInt8}) = vcat(_qgwp_v(id), _qgwp_v(length(value)), value)
 _qgwp_varint_param(id::Integer, v::Integer) = vcat(_qgwp_v(id), _qgwp_v(QGWP._varint_length(UInt64(v))), _qgwp_v(v))
+# appendInitialSourceConnectionID
+_qgwp_iscid(b::Vector{UInt8}) = vcat(b, _qgwp_param(QGWP._TP_INITIAL_SOURCE_CONNECTION_ID, _qgwp_b("foobar")))
 
 # getRandomValueUpTo
 function _qgwp_rand_upto(max::Integer)
@@ -34,6 +41,20 @@ end
 _qgwp_rand() = _qgwp_rand_upto(QGWP._MAX_VARINT)
 
 _qgwp_decode(bytes; from_server::Bool) = QGWP._decode_transport_parameters(bytes; from_server)
+
+# quic-go's Unmarshal: decode, then the presence checks a receiving endpoint
+# makes. The connection's own IDs are set to whatever the parameters carry,
+# so only a missing parameter fails.
+function _qgwp_unmarshal(bytes; from_server::Bool)
+    p = _qgwp_decode(bytes; from_server)
+    p isa QGWP._TransportError && return p
+    conn = QGWP._client_connection(_qcn_client_config(), Int64(0))
+    conn.is_server = !from_server
+    p.initial_source_connection_id === nothing || (conn.peer_cid = copy(p.initial_source_connection_id))
+    p.original_destination_connection_id === nothing || (conn.original_dcid = copy(p.original_destination_connection_id))
+    err = QGWP._check_peer_transport_parameters(conn, p)
+    return err === nothing ? p : err
+end
 
 _qgwp_tp_error(result) = result isa QGWP._TransportError && result.code == QGWP._TRANSPORT_PARAMETER_ERROR
 
@@ -139,6 +160,69 @@ end
         @test p isa QGWP._TransportParameters
         @test p.ack_delay_exponent == 3
         @test p.active_connection_id_limit == 2
+    end
+
+    @testset "TestTransportParameterErrors" begin
+        reset_token = zeros(UInt8, 16)
+        max_stream_count = QGWP._MAX_STREAMS_LIMIT
+        cases = [
+            ("invalid stateless reset token length",
+             _qgwp_param(QGWP._TP_STATELESS_RESET_TOKEN, zeros(UInt8, 15)), true),
+            ("small max UDP payload size",
+             _qgwp_varint_param(QGWP._TP_MAX_UDP_PAYLOAD_SIZE, 1199), true),
+            ("active connection ID limit too small",
+             QGWP._encode_transport_parameters(QGWP._TransportParameters(
+                 active_connection_id_limit = UInt64(1), stateless_reset_token = reset_token)), true),
+            ("ack delay exponent too large",
+             QGWP._encode_transport_parameters(QGWP._TransportParameters(
+                 ack_delay_exponent = UInt64(21), stateless_reset_token = reset_token)), true),
+            ("disable active migration has content",
+             _qgwp_param(QGWP._TP_DISABLE_ACTIVE_MIGRATION, _qgwp_b("foobar")), true),
+            ("server doesn't set original destination connection ID",
+             _qgwp_iscid(_qgwp_param(QGWP._TP_STATELESS_RESET_TOKEN, zeros(UInt8, 16))), true),
+            ("initial source connection ID is missing", UInt8[], false),
+            ("max ack delay is too large",
+             QGWP._encode_transport_parameters(QGWP._TransportParameters(
+                 max_ack_delay_ms = UInt64(1) << 14, stateless_reset_token = reset_token)), true),
+            ("varint value has wrong length",
+             _qgwp_iscid(vcat(_qgwp_v(QGWP._TP_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL), _qgwp_v(2), _qgwp_v(0xdeadbeef))), true),
+            ("initial max streams bidi is too large",
+             _qgwp_iscid(_qgwp_varint_param(QGWP._TP_INITIAL_MAX_STREAMS_BIDI, max_stream_count + 1)), true),
+            ("initial max streams uni is too large",
+             _qgwp_iscid(_qgwp_varint_param(QGWP._TP_INITIAL_MAX_STREAMS_UNI, max_stream_count + 1)), true),
+            ("not enough data to read",
+             vcat(_qgwp_v(0x42), _qgwp_v(7), _qgwp_b("foobar")), true),
+            ("client sent stateless reset token",
+             vcat(_qgwp_v(QGWP._TP_STATELESS_RESET_TOKEN), _qgwp_v(QGWP._varint_length(UInt64(16))), zeros(UInt8, 16)), false),
+            ("client sent original destination connection ID",
+             _qgwp_param(QGWP._TP_ORIGINAL_DESTINATION_CONNECTION_ID, _qgwp_b("foobar")), false),
+            ("huge max ack delay value",
+             _qgwp_iscid(_qgwp_varint_param(QGWP._TP_MAX_ACK_DELAY, typemax(UInt64) ÷ 5)), false),
+        ]
+        for (name, data, from_server) in cases
+            @testset "$name" begin
+                @test _qgwp_tp_error(_qgwp_unmarshal(data; from_server))
+            end
+        end
+    end
+
+    @testset "TestTransportParameterUnknownParameters" begin
+        b = vcat(_qgwp_varint_param(QGWP._TP_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL, 0x1337),
+                 vcat(_qgwp_v(0x42), _qgwp_v(6), _qgwp_b("foobar")),
+                 _qgwp_varint_param(QGWP._TP_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE, 0x42))
+        b = _qgwp_iscid(b)
+        p = _qgwp_unmarshal(b; from_server = false)
+        @test p isa QGWP._TransportParameters
+        @test p.initial_max_stream_data_bidi_local == 0x1337
+        @test p.initial_max_stream_data_bidi_remote == 0x42
+    end
+
+    @testset "TestTransportParameterRejectsDuplicateParameters" begin
+        b = vcat(_qgwp_varint_param(QGWP._TP_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL, 0x1337),
+                 _qgwp_varint_param(QGWP._TP_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE, 0x42),
+                 _qgwp_varint_param(QGWP._TP_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL, 0x1337))
+        b = _qgwp_iscid(b)
+        @test _qgwp_tp_error(_qgwp_unmarshal(b; from_server = false))
     end
 
     pa_ipv4 = (127, 0, 0, 1)

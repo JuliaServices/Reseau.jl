@@ -2,12 +2,14 @@
     QUIC
 
 QUIC transport (RFC 9000/9001/9002), the transport for HTTP/3. So far it
-holds the wire format: packet protection, packet headers, frames, and
-transport parameters. The TLS handshake for QUIC lives in `TLS.QUICConn`. Not
-exported: use it as `Reseau.QUIC`.
+holds the wire format and a sans-I/O connection core, with streams, flow
+control, loss recovery, and congestion control, driven by datagrams and a
+clock its caller supplies. The TLS handshake for QUIC lives in
+`TLS.QUICConn`. Not exported: use it as `Reseau.QUIC`.
 """
 module QUIC
 
+using Random
 using ..Reseau: TLS
 using ..Reseau.TLS:
     _HASH_SHA256,
@@ -22,6 +24,7 @@ using ..Reseau.TLS:
     _free_openssl_aead_state!,
     _hash_len,
     _hkdf_extract,
+    _hmac_data,
     _openssl_decrypt_record_aead!,
     _openssl_encrypt_record_aead!,
     _openssl_require_nonnull,
@@ -36,5 +39,10 @@ include("quic/packet_protection.jl")
 include("quic/packets.jl")
 include("quic/frames.jl")
 include("quic/transport_parameters.jl")
+include("quic/buffers.jl")
+include("quic/stream_state.jl")
+include("quic/conn_ids.jl")
+include("quic/connection.jl")
+include("quic/streams.jl")
 
 end
