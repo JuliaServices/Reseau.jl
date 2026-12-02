@@ -843,6 +843,43 @@ end
         @test_throws ArgumentError TLH._unmarshal_handshake_message(UInt8[TLH._HANDSHAKE_TYPE_FINISHED, 0x01, 0x00, 0x01])
     end
 
+    @testset "Hello, CertificateRequest, and NewSessionTicket parsers reject missing or empty fields" begin
+        # A hello with one extension, built byte by byte, since the marshal
+        # functions never write an empty cookie or point-format list.
+        function hello(type::UInt8, fixed::Vector{UInt8}, extension::UInt16, data::Vector{UInt8})
+            exts = vcat(UInt8[extension >> 8, extension & 0xff, length(data) >> 8, length(data) & 0xff], data)
+            body = vcat(UInt8[0x03, 0x03], zeros(UInt8, 32), fixed, UInt8[length(exts) >> 8, length(exts) & 0xff], exts)
+            return vcat(UInt8[type, 0x00, length(body) >> 8, length(body) & 0xff], body)
+        end
+        # No session id, cipher suites, or compression methods.
+        client_fields = UInt8[0x00, 0x00, 0x00, 0x00]
+        # No session id, TLS_AES_128_GCM_SHA256, no compression.
+        server_fields = UInt8[0x00, 0x13, 0x01, 0x00]
+        for (type, fields, T) in (
+                (TLH._HANDSHAKE_TYPE_CLIENT_HELLO, client_fields, TLH._ClientHelloMsg),
+                (TLH._HANDSHAKE_TYPE_SERVER_HELLO, server_fields, TLH._ServerHelloMsg),
+            )
+            cookie(data) = TLH._unmarshal_handshake_message(hello(type, fields, TLH._HANDSHAKE_EXTENSION_COOKIE, data))
+            points(data) = TLH._unmarshal_handshake_message(hello(type, fields, TLH._HANDSHAKE_EXTENSION_SUPPORTED_POINTS, data))
+            @test cookie(UInt8[0x00, 0x01, 0x30]) isa T
+            @test cookie(UInt8[0x00, 0x00]) === nothing
+            @test points(UInt8[0x01, 0x00]) isa T
+            @test points(UInt8[0x00]) === nothing
+        end
+
+        # Bodies that end after the protocol version.
+        @test TLH._unmarshal_handshake_message(UInt8[TLH._HANDSHAKE_TYPE_CLIENT_HELLO, 0x00, 0x00, 0x02, 0x03, 0x03]) === nothing
+        @test TLH._unmarshal_handshake_message(UInt8[TLH._HANDSHAKE_TYPE_SERVER_HELLO, 0x00, 0x00, 0x02, 0x03, 0x03]) === nothing
+
+        # Certificate types, then no signature algorithms.
+        certificate_request = UInt8[TLH._HANDSHAKE_TYPE_CERTIFICATE_REQUEST, 0x00, 0x00, 0x02, 0x01, 0x40]
+        @test TLH._unmarshal_handshake_message(certificate_request, nothing, TLH.TLS1_2_VERSION) === nothing
+
+        # A ticket lifetime, then nothing else.
+        ticket = UInt8[TLH._HANDSHAKE_TYPE_NEW_SESSION_TICKET, 0x00, 0x00, 0x04, 0x00, 0x00, 0x0e, 0x10]
+        @test TLH._unmarshal_handshake_message(ticket, nothing, TLH.TLS1_3_VERSION) === nothing
+    end
+
     @testset "State-machine parser distinguishes malformed and unexpected messages" begin
         cases = (
             (
