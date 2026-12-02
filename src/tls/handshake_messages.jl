@@ -1144,7 +1144,11 @@ function _unmarshal_client_hello(data::Vector{UInt8})::Union{_ClientHelloMsg, No
     vers = _read_u16!(reader)
     random = _read_bytes!(reader, 32)
     session_id = _read_u8_length_prefixed_bytes!(reader)
-    (vers === nothing || random === nothing || session_id === nothing) && return nothing
+    # An `if`, so every value checked here is known not to be `nothing` below.
+    # Julia 1.14 loses that for `(...) && return` (JuliaLang/julia#65400).
+    if vers === nothing || random === nothing || session_id === nothing
+        return nothing
+    end
     msg.vers = vers
     msg.random = random
     msg.session_id = session_id
@@ -1209,7 +1213,11 @@ function _unmarshal_client_hello(data::Vector{UInt8})::Union{_ClientHelloMsg, No
             end
         elseif extension == _HANDSHAKE_EXTENSION_SUPPORTED_POINTS
             supported_points = _read_u8_length_prefixed_bytes!(ext_reader)
-            (supported_points === nothing || isempty(supported_points)) && return nothing
+            # An `if`, so every value checked here is known not to be `nothing` below.
+            # Julia 1.14 loses that for `(...) && return` (JuliaLang/julia#65400).
+            if supported_points === nothing || isempty(supported_points)
+                return nothing
+            end
             msg.supported_points = supported_points
         elseif extension == _HANDSHAKE_EXTENSION_SESSION_TICKET
             msg.ticket_supported = true
@@ -1263,7 +1271,11 @@ function _unmarshal_client_hello(data::Vector{UInt8})::Union{_ClientHelloMsg, No
             end
         elseif extension == _HANDSHAKE_EXTENSION_COOKIE
             cookie = _read_u16_length_prefixed_bytes!(ext_reader)
-            (cookie === nothing || isempty(cookie)) && return nothing
+            # An `if`, so every value checked here is known not to be `nothing` below.
+            # Julia 1.14 loses that for `(...) && return` (JuliaLang/julia#65400).
+            if cookie === nothing || isempty(cookie)
+                return nothing
+            end
             msg.cookie = cookie
         elseif extension == _HANDSHAKE_EXTENSION_KEY_SHARE
             shares_reader = _read_u16_length_prefixed_reader!(ext_reader)
@@ -1325,7 +1337,11 @@ function _unmarshal_server_hello(data::Vector{UInt8})::Union{_ServerHelloMsg, No
     session_id = _read_u8_length_prefixed_bytes!(reader)
     cipher_suite = _read_u16!(reader)
     compression_method = _read_u8!(reader)
-    (vers === nothing || random === nothing || session_id === nothing || cipher_suite === nothing || compression_method === nothing) && return nothing
+    # An `if`, so every value checked here is known not to be `nothing` below.
+    # Julia 1.14 loses that for `(...) && return` (JuliaLang/julia#65400).
+    if vers === nothing || random === nothing || session_id === nothing || cipher_suite === nothing || compression_method === nothing
+        return nothing
+    end
     msg.vers = vers
     msg.random = random
     msg.session_id = session_id
@@ -1378,7 +1394,11 @@ function _unmarshal_server_hello(data::Vector{UInt8})::Union{_ServerHelloMsg, No
             msg.supported_version = supported_version
         elseif extension == _HANDSHAKE_EXTENSION_COOKIE
             cookie = _read_u16_length_prefixed_bytes!(ext_reader)
-            (cookie === nothing || isempty(cookie)) && return nothing
+            # An `if`, so every value checked here is known not to be `nothing` below.
+            # Julia 1.14 loses that for `(...) && return` (JuliaLang/julia#65400).
+            if cookie === nothing || isempty(cookie)
+                return nothing
+            end
             msg.cookie = cookie
         elseif extension == _HANDSHAKE_EXTENSION_KEY_SHARE
             if _reader_remaining(ext_reader) == 2
@@ -1398,7 +1418,11 @@ function _unmarshal_server_hello(data::Vector{UInt8})::Union{_ServerHelloMsg, No
             msg.selected_identity = selected_identity
         elseif extension == _HANDSHAKE_EXTENSION_SUPPORTED_POINTS
             supported_points = _read_u8_length_prefixed_bytes!(ext_reader)
-            (supported_points === nothing || isempty(supported_points)) && return nothing
+            # An `if`, so every value checked here is known not to be `nothing` below.
+            # Julia 1.14 loses that for `(...) && return` (JuliaLang/julia#65400).
+            if supported_points === nothing || isempty(supported_points)
+                return nothing
+            end
             msg.supported_points = supported_points
         elseif extension == _HANDSHAKE_EXTENSION_ENCRYPTED_CLIENT_HELLO
             msg.encrypted_client_hello = _read_remaining_bytes!(ext_reader)
@@ -1496,7 +1520,11 @@ function _unmarshal_certificate_request_tls12(data::Vector{UInt8})::Union{_Certi
     certificate_types = _read_u8_length_prefixed_bytes!(reader)
     sigalgs_reader = _read_u16_length_prefixed_reader!(reader)
     authorities_reader = _read_u16_length_prefixed_reader!(reader)
-    (certificate_types === nothing || sigalgs_reader === nothing || authorities_reader === nothing || !_reader_empty(reader)) && return nothing
+    # An `if`, so every value checked here is known not to be `nothing` below.
+    # Julia 1.14 loses that for `(...) && return` (JuliaLang/julia#65400).
+    if certificate_types === nothing || sigalgs_reader === nothing || authorities_reader === nothing || !_reader_empty(reader)
+        return nothing
+    end
 
     msg.certificate_types = certificate_types
     msg.supported_signature_algorithms = UInt16[]
@@ -1677,7 +1705,11 @@ function _unmarshal_new_session_ticket_tls13(data::Vector{UInt8})::Union{_NewSes
     nonce = _read_u8_length_prefixed_bytes!(reader)
     label = _read_u16_length_prefixed_bytes!(reader)
     extensions_reader = _read_u16_length_prefixed_reader!(reader)
-    (lifetime === nothing || age_add === nothing || nonce === nothing || label === nothing || extensions_reader === nothing || !_reader_empty(reader)) && return nothing
+    # An `if`, so every value checked here is known not to be `nothing` below.
+    # Julia 1.14 loses that for `(...) && return` (JuliaLang/julia#65400).
+    if lifetime === nothing || age_add === nothing || nonce === nothing || label === nothing || extensions_reader === nothing || !_reader_empty(reader)
+        return nothing
+    end
 
     msg.lifetime = lifetime
     msg.age_add = age_add
