@@ -113,6 +113,15 @@ const _V4_MAPPED_PREFIX = (
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff,
 )
 
+# Compares element by element: slicing the tuple would lose its length and
+# leave a dynamic `==` that `juliac --trim` cannot compile.
+@inline function _is_v4_mapped(ip::NTuple{16, UInt8})::Bool
+    for i in 1:12
+        ip[i] == _V4_MAPPED_PREFIX[i] || return false
+    end
+    return true
+end
+
 """
     _coerce_family(addr, family) -> SocketEndpoint
 
@@ -131,7 +140,7 @@ mismatched family throws `ArgumentError`.
     end
     if family == SocketOps.AF_INET && addr isa SocketAddrV6
         ip = addr.ip
-        if ip[1:12] == _V4_MAPPED_PREFIX && addr.scope_id == 0
+        if _is_v4_mapped(ip) && addr.scope_id == 0
             return SocketAddrV4((ip[13], ip[14], ip[15], ip[16]), addr.port)
         end
     end
@@ -297,6 +306,26 @@ function _send_payload!(conn::Conn, data::AbstractVector{UInt8}, dest)::Int
     return _send_payload!(conn, Vector{UInt8}(data), dest)
 end
 
+@inline _segments_dest(addr::SocketAddrV4) = (Ref(_to_sockaddr(addr)), sizeof(SocketOps.SockAddrIn))
+@inline _segments_dest(addr::SocketAddrV6) = (Ref(_to_sockaddr(addr)), sizeof(SocketOps.SockAddrIn6))
+
+# Linux only: sends `nbytes` of `buf` as datagrams of `segment_size` bytes,
+# the last perhaps shorter, with one system call (UDP generic segmentation
+# offload), to the connected peer when `addr` is `nothing`. Throws
+# `SystemError` when segmentation is unavailable; nothing was sent then.
+function _send_segments!(conn::Conn, buf::Vector{UInt8}, nbytes::Int, segment_size::Int, addr::Union{Nothing, SocketAddr})::Nothing
+    0 <= nbytes <= length(buf) || throw(ArgumentError("nbytes exceeds the buffer"))
+    if addr === nothing
+        _is_connected(conn) || throw(ArgumentError("sending without an address requires a connected UDP socket"))
+        GC.@preserve buf IOPoll.sendmsg_segments_ptr!(conn.fd.pfd, pointer(buf), nbytes, buf, nothing, 0, segment_size)
+    else
+        _is_connected(conn) && throw(ArgumentError("sending to an address on a connected UDP socket"))
+        dest, destlen = _segments_dest(_coerce_family(addr, conn.fd.family))
+        GC.@preserve buf IOPoll.sendmsg_segments_ptr!(conn.fd.pfd, pointer(buf), nbytes, buf, dest, destlen, segment_size)
+    end
+    return nothing
+end
+
 """
     send(conn::Conn, data) -> Nothing
 
@@ -349,6 +378,181 @@ function _recv_datagram!(conn::Conn, buf::MutableByteBuffer, allow_truncate::Boo
         throw(TruncatedDatagramError(n))
     end
     return n, _peer_endpoint(peer)
+end
+
+# Receives one datagram into `buf` only if one is already queued: `(-1,
+# nothing)` otherwise, and always on Windows. Used to drain a socket after a
+# blocking receive returned, without waiting again.
+function _try_recvfrom!(conn::Conn, buf::Vector{UInt8})::Tuple{Int, Union{Nothing, SocketEndpoint}}
+    n, peer, truncated = GC.@preserve buf IOPoll.try_recvfrom_ptr!(conn.fd.pfd, pointer(buf), length(buf), buf)
+    n < 0 && return -1, nothing
+    truncated && throw(TruncatedDatagramError(n))
+    return n, _peer_endpoint(peer)
+end
+
+# Whether the kernel segments UDP sends (UDP_SEGMENT): as quic-go's
+# isGSOEnabled, kernel 5 or later and the socket option known. Before 4.18
+# the control message is ignored and a batch goes out as one datagram.
+function _gso_supported(conn::Conn)::Bool
+    @static if IOPoll._UDP_OFFLOAD
+        _kernel_major() >= 5 || return false
+        try
+            SocketOps.get_sockopt_int(conn.fd.pfd.sysfd, SocketOps.SOL_UDP, SocketOps.UDP_SEGMENT)
+            return true
+        catch
+            return false
+        end
+    else
+        return false
+    end
+end
+
+# Linux only: lets the kernel coalesce runs of datagrams from one peer into
+# one receive (UDP generic receive offload); read them with
+# `_recv_segments!`. Returns whether the option took effect.
+function _enable_gro!(conn::Conn)::Bool
+    @static if IOPoll._UDP_OFFLOAD
+        try
+            SocketOps.set_sockopt_int(conn.fd.pfd.sysfd, SocketOps.SOL_UDP, SocketOps.UDP_GRO, 1)
+            return true
+        catch
+            return false
+        end
+    else
+        return false
+    end
+end
+
+# Receives into `buf`: the byte count, the sender, and the size of each
+# datagram when the kernel coalesced several (0 for a single datagram). With
+# `wait = false`, returns `(-1, nothing, 0)` when nothing is queued.
+@inline function _recv_segments!(conn::Conn, buf::Vector{UInt8}, wait::Bool)::Tuple{Int, Union{Nothing, SocketEndpoint}, Int}
+    n, peer, segment, truncated = GC.@preserve buf IOPoll.recvmsg_segments_ptr!(conn.fd.pfd, pointer(buf), length(buf), buf, wait)
+    n < 0 && return -1, nothing, 0
+    truncated && throw(TruncatedDatagramError(n))
+    return n, _peer_endpoint(peer), segment
+end
+
+# Path MTU options: linux/in.h and linux/in6.h, Darwin's and FreeBSD's
+# netinet/in.h and netinet6/in6.h, and Windows' ws2ipdef.h. Each
+# `_DONT_FRAGMENT` is the option, and its value, that sets Don't Fragment.
+@static if Sys.islinux()
+    const _IP_MTU = Cint(14)
+    const _IPV6_MTU = Cint(24)
+    # IP_MTU_DISCOVER and IPV6_MTU_DISCOVER set to IP_PMTUDISC_PROBE: Don't
+    # Fragment, ignoring the kernel's cached path MTU, so that a datagram too
+    # large for the path is lost (or refused locally) instead of fragmented:
+    # what path MTU probing needs.
+    const _DONT_FRAGMENT_V4 = (Cint(10), 3)
+    const _DONT_FRAGMENT_V6 = (Cint(23), 3)
+elseif Sys.isapple()
+    # IP_DONTFRAG and IPV6_DONTFRAG.
+    const _DONT_FRAGMENT_V4 = (Cint(28), 1)
+    const _DONT_FRAGMENT_V6 = (Cint(62), 1)
+elseif Sys.isfreebsd()
+    # IP_DONTFRAG and IPV6_DONTFRAG.
+    const _DONT_FRAGMENT_V4 = (Cint(67), 1)
+    const _DONT_FRAGMENT_V6 = (Cint(62), 1)
+elseif Sys.iswindows()
+    # IP_DONTFRAGMENT and IPV6_DONTFRAG.
+    const _DONT_FRAGMENT_V4 = (Cint(14), 1)
+    const _DONT_FRAGMENT_V6 = (Cint(14), 1)
+else
+    # Without socket support, setting any option fails with ENOSYS.
+    const _DONT_FRAGMENT_V4 = (Cint(0), 1)
+    const _DONT_FRAGMENT_V6 = (Cint(0), 1)
+end
+
+# Whether the socket may carry IPv4 datagrams: an IPv4 socket, or a
+# dual-stack IPv6 one that is unconnected or connected to an IPv4-mapped peer.
+function _carries_ipv4(conn::Conn)::Bool
+    conn.fd.family == SocketOps.AF_INET6 || return true
+    raddr = conn.fd.raddr
+    raddr isa SocketAddrV4 && return true
+    raddr isa SocketAddrV6 && return _is_v4_mapped(raddr.ip)
+    try
+        return SocketOps.get_sockopt_int(conn.fd.pfd.sysfd, SocketOps.IPPROTO_IPV6, SocketOps.IPV6_V6ONLY) == 0
+    catch
+        return true
+    end
+end
+
+# The running kernel's major version (Linux, or Darwin on macOS), or 0 when
+# unknown.
+function _kernel_major()::Int
+    release = try
+        @static if Sys.islinux()
+            read("/proc/sys/kernel/osrelease", String)
+        elseif Sys.isapple()
+            buf = zeros(UInt8, 64)
+            len = Ref{Csize_t}(length(buf))
+            ret = GC.@preserve buf @ccall sysctlbyname(
+                "kern.osrelease"::Cstring, pointer(buf)::Ptr{UInt8}, len::Ref{Csize_t}, C_NULL::Ptr{Cvoid}, 0::Csize_t,
+            )::Cint
+            ret == 0 || return 0
+            String(buf[1:(something(findfirst(iszero, buf), length(buf) + 1) - 1)])
+        else
+            return 0
+        end
+    catch
+        return 0
+    end
+    dot = findfirst(==('.'), release)
+    dot === nothing && return 0
+    v = tryparse(Int, release[1:prevind(release, dot)])
+    return v === nothing ? 0 : v
+end
+
+# Sets Don't Fragment on outgoing datagrams; returns whether it took effect
+# for every datagram the socket may send, or path MTU probes could be
+# fragmented and seem to succeed. On a dual-stack IPv6 socket, IPv4
+# datagrams get it (draft-seemann-tsvwg-udp-fragmentation) from the IPv4
+# option on Linux and Windows, and from the IPv6 option on macOS, reliably
+# only from macOS 15 (Darwin 24). macOS before 11 (Darwin 20) ignores the
+# options, as quic-go and Chromium find.
+#
+# Differs from quic-go: FreeBSD sets it too, except on dual-stack sockets,
+# where which option governs IPv4 datagrams is unverified; and on Linux and
+# Windows a dual-stack socket needs both options rather than either.
+function _set_dont_fragment!(conn::Conn)::Bool
+    @static if Sys.isapple()
+        _kernel_major() >= 20 || return false
+    end
+    sysfd = conn.fd.pfd.sysfd
+    try
+        if conn.fd.family == SocketOps.AF_INET
+            SocketOps.set_sockopt_int(sysfd, SocketOps.IPPROTO_IP, _DONT_FRAGMENT_V4...)
+            return true
+        end
+        SocketOps.set_sockopt_int(sysfd, SocketOps.IPPROTO_IPV6, _DONT_FRAGMENT_V6...)
+        _carries_ipv4(conn) || return true
+        @static if Sys.islinux() || Sys.iswindows()
+            SocketOps.set_sockopt_int(sysfd, SocketOps.IPPROTO_IP, _DONT_FRAGMENT_V4...)
+            return true
+        elseif Sys.isapple()
+            return _kernel_major() >= 24
+        else
+            return false
+        end
+    catch
+        return false
+    end
+end
+
+# The MTU of a connected socket's route, from the kernel (Linux), or 0 when
+# unknown, as for an unconnected socket.
+function _path_mtu(conn::Conn)::Int
+    @static if Sys.islinux()
+        _is_connected(conn) || return 0
+        v6 = conn.fd.family == SocketOps.AF_INET6
+        try
+            return Int(SocketOps.get_sockopt_int(conn.fd.pfd.sysfd, v6 ? SocketOps.IPPROTO_IPV6 : SocketOps.IPPROTO_IP, v6 ? _IPV6_MTU : _IP_MTU))
+        catch
+            return 0
+        end
+    else
+        return 0
+    end
 end
 
 const _RECV_SCRATCH_BYTES = 65535

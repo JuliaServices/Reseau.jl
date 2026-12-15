@@ -541,7 +541,7 @@ function send_to!(
     end
 end
 
-function recv_msg!(fd::Cint, msg::Ref{MsgHdr}, flags::Cint = Cint(0))::Cssize_t
+@inline function recv_msg!(fd::Cint, msg::Ref{MsgHdr}, flags::Cint = Cint(0))::Cssize_t
     while true
         n = @gcsafe_ccall recvmsg(fd::Cint, msg::Ref{MsgHdr}, flags::Cint)::Cssize_t
         if n == -1
@@ -551,7 +551,7 @@ function recv_msg!(fd::Cint, msg::Ref{MsgHdr}, flags::Cint = Cint(0))::Cssize_t
     end
 end
 
-function send_msg!(fd::Cint, msg::Ref{MsgHdr}, flags::Cint = Cint(0))::Cssize_t
+@inline function send_msg!(fd::Cint, msg::Ref{MsgHdr}, flags::Cint = Cint(0))::Cssize_t
     while true
         n = @gcsafe_ccall sendmsg(fd::Cint, msg::Ref{MsgHdr}, flags::Cint)::Cssize_t
         if n == -1
