@@ -57,7 +57,8 @@ end
 
 One step of a QUIC TLS handshake, returned by [`next_event!`](@ref). Which
 fields are meaningful depends on `kind` (see [`QUICEventKind`](@ref)). The
-event owns `data`.
+event owns `data` for the kinds that carry any; for the others it is a shared
+empty vector that must not be mutated.
 """
 struct QUICEvent
     kind::QUICEventKind.T
@@ -232,7 +233,8 @@ end
     next_event!(q::QUICConn) -> QUICEvent
 
 Return the next pending event, or one with kind `NoEvent` when there is none.
-After a failure the `Error` event comes once, ahead of anything still queued.
+After a failure the `Error` event comes once, and events still queued are
+dropped.
 """
 function next_event!(q::QUICConn)::QUICEvent
     err = q.handshake_error
@@ -265,6 +267,9 @@ function handle_data!(q::QUICConn, level::QUICEncryptionLevel.T, data::AbstractV
     q.started || throw(_quic_misuse_error("handle_data", "tls: handle_data! called before start!"))
     level == q.read_level ||
         throw(_quic_misuse_error("handle_data", "tls: handshake data received at wrong level"))
+    # Nothing reads `hand` after a failure, so do not let it grow.
+    err = q.handshake_error
+    err === nothing || throw(err)
     append!(q.hand, data)
     q.handshake_exited || _quic_resume_handshake!(q)
     err = q.handshake_error
@@ -279,7 +284,9 @@ end
 
 Set the QUIC transport parameters to send to the peer. Set them before
 [`start!`](@ref), or when a `TransportParametersRequired` event asks; a server
-may wait until it has seen the client's.
+may wait until it has seen the client's. If the handshake then fails, the next
+[`next_event!`](@ref) returns the `Error`. Parameters set after the handshake
+has sent them are not used.
 """
 function set_transport_parameters!(q::QUICConn, params::AbstractVector{UInt8})::Nothing
     q.transport_parameters = Vector{UInt8}(params)
@@ -515,6 +522,9 @@ function _quic_handle_post_handshake_messages!(q::QUICConn)::Nothing
             end
             q.is_server && _tls_fail(_TLS_ALERT_UNEXPECTED_MESSAGE, "tls: received unexpected post-handshake message from the client")
             msg = _tls13_validate_new_session_ticket(raw)
+            # RFC 9001 Section 4.6.1.
+            msg.max_early_data == 0x00000000 || msg.max_early_data == 0xffffffff ||
+                _tls_fail(_TLS_ALERT_ILLEGAL_PARAMETER, "tls: invalid early data for QUIC connection")
             msg.lifetime == 0x00000000 && continue
             _tls13_store_new_session_ticket!(q, msg)
         end

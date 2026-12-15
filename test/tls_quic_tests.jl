@@ -399,6 +399,32 @@ end
             e = TLQ.next_event!(srv.conn)
             @test e.kind == QEK.Error
             @test e.err === err
+            # Data fed after the failure is not buffered.
+            buffered = length(srv.conn.hand)
+            @test_throws TLQ.TLSError TLQ.handle_data!(srv.conn, QEL.Application, UInt8[0x00])
+            @test length(srv.conn.hand) == buffered
+        finally
+            _quic_close_all!(cli, srv)
+        end
+    end
+
+    @testset "session ticket with early data QUIC forbids" begin
+        cli = _quic_test_client(_quic_client_config())
+        srv = _quic_test_server(_quic_server_config())
+        try
+            _quic_handshake!(cli, srv)
+            ticket = TLQ._NewSessionTicketMsgTLS13()
+            ticket.lifetime = UInt32(60)
+            ticket.label = UInt8[0x01]
+            ticket.max_early_data = UInt32(16384)
+            err = try
+                TLQ.handle_data!(cli.conn, QEL.Application, TLQ._marshal_new_session_ticket_tls13(ticket))
+                nothing
+            catch ex
+                ex
+            end
+            @test err isa TLQ.TLSError
+            err isa TLQ.TLSError && @test TLQ.alert_code(err) == TLQ._TLS_ALERT_ILLEGAL_PARAMETER
         finally
             _quic_close_all!(cli, srv)
         end
