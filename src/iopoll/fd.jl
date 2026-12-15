@@ -602,6 +602,26 @@ function set_sockopt_int!(
 end
 
 """
+    try_set_sockopt_int!(fd, level, optname, value) -> errno
+    try_get_sockopt_int(fd, level, optname) -> (value, errno)
+
+Like [`set_sockopt_int!`](@ref) and its getter, but a failing call returns its
+nonzero `errno`, for callers that probe whether an option is supported. A
+closed `fd` still throws.
+"""
+function try_set_sockopt_int!(fd::FD, level::Cint, optname::Cint, value::Integer)::Int32
+    return _with_fd_ref(fd) do sysfd
+        SocketOps.try_set_sockopt_int(sysfd, level, optname, value)
+    end
+end
+
+function try_get_sockopt_int(fd::FD, level::Cint, optname::Cint)::Tuple{Int32, Int32}
+    return _with_fd_ref(fd) do sysfd
+        SocketOps.try_get_sockopt_int(sysfd, level, optname)
+    end
+end
+
+"""
     set_sockopt_bytes!(fd, level, optname, ref)
 
 Set a socket option wider than a `Cint` (e.g. `SO_LINGER`) from `ref` while

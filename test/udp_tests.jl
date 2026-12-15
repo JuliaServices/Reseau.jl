@@ -478,7 +478,7 @@ end
             # Receives complete through IOCP, so nothing drains.
             @test UDP._try_recvfrom!(receiver, buf) == (-1, nothing)
         else
-            k, peer = UDP._try_recvfrom!(receiver, buf)
+            k, peer = UDP._try_recvfrom!(receiver, view(buf, 1:32))
             @test buf[1:k] == UInt8[0x02, 0x03]
             @test peer == from
             @test UDP._try_recvfrom!(receiver, buf) == (-1, nothing)
@@ -517,12 +517,7 @@ end
         elseif Sys.isfreebsd()
             return false
         else
-            try
-                Reseau.SocketOps.set_sockopt_int(sock.fd.pfd.sysfd, Reseau.SocketOps.IPPROTO_IP, UDP._DONT_FRAGMENT_V4...)
-                return true
-            catch
-                return false
-            end
+            return Reseau.SocketOps.try_set_sockopt_int(sock.fd.pfd.sysfd, Reseau.SocketOps.IPPROTO_IP, UDP._DONT_FRAGMENT_V4...) == 0
         end
     end
     # Bound to a wildcard, an IPv6 listener is dual-stack; bound to ::1 it is
@@ -533,17 +528,25 @@ end
         catch
             continue  # no IPv6
         end
-        sender = UDP.connect(UDP.local_addr(receiver))
-        v6only = UDP.listen(UDP.loopback_addr6(0); v6only = true)
+        sender = nothing
+        v6only = nothing
         try
+            sender = UDP.connect(UDP.local_addr(receiver))
+            v6only = try
+                UDP.listen(UDP.loopback_addr6(0); v6only = true)
+            catch
+                nothing  # no IPv6
+            end
             v4 = addr isa UDP.SocketAddrV4
             # The listener is IPv4 or dual-stack; the IPv6 sockets connected
             # to an IPv6 peer, or IPv6-only, send no IPv4.
             @test UDP._carries_ipv4(receiver)
             @test UDP._carries_ipv4(sender) == v4
-            @test !UDP._carries_ipv4(v6only)
             @test UDP._set_dont_fragment!(sender) == supported
-            @test UDP._set_dont_fragment!(v6only) == supported
+            if v6only !== nothing
+                @test !UDP._carries_ipv4(v6only)
+                @test UDP._set_dont_fragment!(v6only) == supported
+            end
             # A dual-stack socket counts only where its IPv4 datagrams get it too.
             @test UDP._set_dont_fragment!(receiver) == (supported && (v4 || dual_stack_dont_fragment(receiver)))
             Sys.islinux() && @test UDP._set_dont_fragment!(receiver)
@@ -556,9 +559,9 @@ end
                 @test UDP._path_mtu(sender) == 0
             end
         finally
-            close(sender)
+            sender === nothing || close(sender)
             close(receiver)
-            close(v6only)
+            v6only === nothing || close(v6only)
         end
     end
     # An IPv6 socket connected to an IPv4 peer sends IPv4 datagrams.

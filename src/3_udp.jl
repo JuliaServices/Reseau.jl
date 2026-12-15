@@ -363,8 +363,13 @@ end
 # Receives one datagram into `buf` only if one is already queued: `(-1,
 # nothing)` otherwise, and always on Windows. Used to drain a socket after a
 # blocking receive returned, without waiting again.
-function _try_recvfrom!(conn::Conn, buf::Vector{UInt8})::Tuple{Int, Union{Nothing, SocketEndpoint}}
-    n, peer, truncated = GC.@preserve buf IOPoll.try_recvfrom_ptr!(conn.fd.pfd, pointer(buf), length(buf), buf)
+function _try_recvfrom!(conn::Conn, buf::MutableByteBuffer)::Tuple{Int, Union{Nothing, SocketEndpoint}}
+    n, peer, truncated = GC.@preserve buf IOPoll.try_recvfrom_ptr!(
+        conn.fd.pfd,
+        Base.unsafe_convert(Ptr{UInt8}, buf),
+        length(buf),
+        buf,
+    )
     n < 0 && return -1, nothing
     truncated && throw(TruncatedDatagramError(n))
     return n, _peer_endpoint(peer)
@@ -407,11 +412,8 @@ function _carries_ipv4(conn::Conn)::Bool
     raddr = conn.fd.raddr
     raddr isa SocketAddrV4 && return true
     raddr isa SocketAddrV6 && return _is_v4_mapped(raddr.ip)
-    try
-        return SocketOps.get_sockopt_int(conn.fd.pfd.sysfd, SocketOps.IPPROTO_IPV6, SocketOps.IPV6_V6ONLY) == 0
-    catch
-        return true
-    end
+    v6only, errno = IOPoll.try_get_sockopt_int(conn.fd.pfd, SocketOps.IPPROTO_IPV6, SocketOps.IPV6_V6ONLY)
+    return errno != 0 || v6only == 0
 end
 
 # The running kernel's major version (Linux, or Darwin on macOS), or 0 when
@@ -455,23 +457,17 @@ function _set_dont_fragment!(conn::Conn)::Bool
     @static if Sys.isapple()
         _kernel_major() >= 20 || return false
     end
-    sysfd = conn.fd.pfd.sysfd
-    try
-        if conn.fd.family == SocketOps.AF_INET
-            SocketOps.set_sockopt_int(sysfd, SocketOps.IPPROTO_IP, _DONT_FRAGMENT_V4...)
-            return true
-        end
-        SocketOps.set_sockopt_int(sysfd, SocketOps.IPPROTO_IPV6, _DONT_FRAGMENT_V6...)
-        _carries_ipv4(conn) || return true
-        @static if Sys.islinux() || Sys.iswindows()
-            SocketOps.set_sockopt_int(sysfd, SocketOps.IPPROTO_IP, _DONT_FRAGMENT_V4...)
-            return true
-        elseif Sys.isapple()
-            return _kernel_major() >= 24
-        else
-            return false
-        end
-    catch
+    pfd = conn.fd.pfd
+    if conn.fd.family == SocketOps.AF_INET
+        return IOPoll.try_set_sockopt_int!(pfd, SocketOps.IPPROTO_IP, _DONT_FRAGMENT_V4...) == 0
+    end
+    IOPoll.try_set_sockopt_int!(pfd, SocketOps.IPPROTO_IPV6, _DONT_FRAGMENT_V6...) == 0 || return false
+    _carries_ipv4(conn) || return true
+    @static if Sys.islinux() || Sys.iswindows()
+        return IOPoll.try_set_sockopt_int!(pfd, SocketOps.IPPROTO_IP, _DONT_FRAGMENT_V4...) == 0
+    elseif Sys.isapple()
+        return _kernel_major() >= 24
+    else
         return false
     end
 end
@@ -482,11 +478,8 @@ function _path_mtu(conn::Conn)::Int
     @static if Sys.islinux()
         _is_connected(conn) || return 0
         v6 = conn.fd.family == SocketOps.AF_INET6
-        try
-            return Int(SocketOps.get_sockopt_int(conn.fd.pfd.sysfd, v6 ? SocketOps.IPPROTO_IPV6 : SocketOps.IPPROTO_IP, v6 ? _IPV6_MTU : _IP_MTU))
-        catch
-            return 0
-        end
+        mtu, errno = IOPoll.try_get_sockopt_int(conn.fd.pfd, v6 ? SocketOps.IPPROTO_IPV6 : SocketOps.IPPROTO_IP, v6 ? _IPV6_MTU : _IP_MTU)
+        return errno == 0 ? Int(mtu) : 0
     else
         return 0
     end
