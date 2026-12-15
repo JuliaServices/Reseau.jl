@@ -587,6 +587,14 @@ function set_sockopt_int(fd::SocketFD, level::Cint, optname::Cint, value::Intege
     _throw_enosys("setsockopt")
 end
 
+function try_get_sockopt_int(fd::SocketFD, level::Cint, optname::Cint)::Tuple{Int32, Int32}
+    return Int32(0), Int32(Base.Libc.ENOSYS)
+end
+
+function try_set_sockopt_int(fd::SocketFD, level::Cint, optname::Cint, value::Integer)::Int32
+    return Int32(Base.Libc.ENOSYS)
+end
+
 function set_sockopt_bytes(fd::SocketFD, level::Cint, optname::Cint, ptr::Ptr{Cvoid}, len::Integer)::Nothing
     _throw_enosys("set_sockopt_bytes")
 end

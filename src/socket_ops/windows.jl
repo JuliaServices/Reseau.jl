@@ -858,6 +858,17 @@ end
 Read an integer socket option and return it in host byte order.
 """
 function get_sockopt_int(fd::SocketFD, level::Cint, optname::Cint)::Int32
+    value, errno = try_get_sockopt_int(fd, level, optname)
+    errno == Int32(0) || _throw_errno("getsockopt", errno)
+    return value
+end
+
+"""
+    try_get_sockopt_int(fd, level, optname) -> (value, errno)
+
+Like `get_sockopt_int`, but reports failure as a nonzero `errno`.
+"""
+function try_get_sockopt_int(fd::SocketFD, level::Cint, optname::Cint)::Tuple{Int32, Int32}
     value = Ref{Cint}(0)
     optlen = Ref{Cint}(Cint(sizeof(Cint)))
     ret = GC.@preserve value begin
@@ -872,8 +883,8 @@ function get_sockopt_int(fd::SocketFD, level::Cint, optname::Cint)::Int32
             optlen,
         )
     end
-    ret == 0 && return Int32(value[])
-    _throw_errno("getsockopt", _map_wsa_errno(_wsa_get_last_error()))
+    ret == 0 && return Int32(value[]), Int32(0)
+    return Int32(0), _map_wsa_errno(_wsa_get_last_error())
 end
 
 """
@@ -882,6 +893,17 @@ end
 Write an integer socket option.
 """
 function set_sockopt_int(fd::SocketFD, level::Cint, optname::Cint, value::Integer)
+    errno = try_set_sockopt_int(fd, level, optname, value)
+    errno == Int32(0) || _throw_errno("setsockopt", errno)
+    return nothing
+end
+
+"""
+    try_set_sockopt_int(fd, level, optname, value) -> errno
+
+Like `set_sockopt_int`, but reports failure as a nonzero `errno`.
+"""
+function try_set_sockopt_int(fd::SocketFD, level::Cint, optname::Cint, value::Integer)::Int32
     raw = Ref{Cint}(Cint(value))
     ret = GC.@preserve raw begin
         @win32_cconv ccall(
@@ -895,8 +917,8 @@ function set_sockopt_int(fd::SocketFD, level::Cint, optname::Cint, value::Intege
             Cint(sizeof(Cint)),
         )
     end
-    ret == 0 && return nothing
-    _throw_errno("setsockopt", _map_wsa_errno(_wsa_get_last_error()))
+    ret == 0 && return Int32(0)
+    return _map_wsa_errno(_wsa_get_last_error())
 end
 
 
