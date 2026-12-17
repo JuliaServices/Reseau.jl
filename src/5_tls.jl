@@ -33,9 +33,16 @@ operation-specific handling.
 """
 const DeadlineExceededError = IOPoll.DeadlineExceededError
 
-# Use the bundled string path instead of a LazyLibrary operand so trim-compiled apps
-# avoid the dynamic `dlopen(::LazyLibrary)` callback path at runtime.
-_LIBCRYPTO_PATH::String = string(OpenSSL_jll.libcrypto_path)
+# Julia 1.14 added support for LazyLibrary callbacks in trimmed images.
+# Retain the library object so the bundler can identify this dependency.
+# Older trim compilers need a string path resolved at startup.
+const _LAZY_LIBCRYPTO = isdefined(Core, :LazyLibraryCallback) &&
+    OpenSSL_jll.libcrypto isa Base.Libc.Libdl.LazyLibrary
+@static if _LAZY_LIBCRYPTO
+    const _LIBCRYPTO_PATH = OpenSSL_jll.libcrypto
+else
+    _LIBCRYPTO_PATH::String = string(OpenSSL_jll.libcrypto_path)
+end
 
 const TLS1_2_VERSION = UInt16(0x0303)
 const TLS1_3_VERSION = UInt16(0x0304)
@@ -773,7 +780,9 @@ end
 function __init__()
     # The TLS implementation uses libcrypto directly. OpenSSL 3 initializes
     # it on first use, so plain TCP and UDP need not load either library.
-    global _LIBCRYPTO_PATH = OpenSSL_jll.libcrypto_path
+    @static if !_LAZY_LIBCRYPTO
+        global _LIBCRYPTO_PATH = OpenSSL_jll.libcrypto_path
+    end
     empty!(_TLS_LOCAL_IDENTITY_CACHE)
     return nothing
 end
