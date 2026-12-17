@@ -420,6 +420,16 @@ function _compute_tls13_real_certificate_server_flight(
 end
 
 @testset "TLS 1.3 client handshake phases 2-4" begin
+    @testset "OpenSSL identifiers are resolved on demand" begin
+        cache = TLHC._OpenSSLID(0)
+        @test_throws ArgumentError TLHC._openssl_id!(cache, "not-an-openssl-id", "unknown")
+        @test (@atomic cache.value) == 0
+        tasks = [Threads.@spawn TLHC._openssl_id!(cache, "X25519", "X25519") for _ in 1:16]
+        ids = fetch.(tasks)
+        @test all(==(TLHC._init_x25519_pkey_id!()), ids)
+        @test (@atomic cache.value) == first(ids) > 0
+    end
+
     @testset "OpenSSL primitive helpers cover the real provider path" begin
         @test TLHC._init_x25519_pkey_id!() > 0
         @test TLHC._init_p256_group_nid!() > 0

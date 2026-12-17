@@ -17,11 +17,15 @@ const _TLS_GROUP_SECP384R1 = UInt16(0x0018)
 const _TLS_GROUP_SECP521R1 = UInt16(0x0019)
 const _TLS_GROUP_X25519 = UInt16(0x001d)
 
-const _X25519_PKEY_ID = Ref{Cint}(0)
-const _ED25519_PKEY_ID = Ref{Cint}(0)
-const _P256_GROUP_NID = Ref{Cint}(0)
-const _P384_GROUP_NID = Ref{Cint}(0)
-const _P521_GROUP_NID = Ref{Cint}(0)
+mutable struct _OpenSSLID
+    @atomic value::Cint
+end
+
+const _X25519_PKEY_ID = _OpenSSLID(0)
+const _ED25519_PKEY_ID = _OpenSSLID(0)
+const _P256_GROUP_NID = _OpenSSLID(0)
+const _P384_GROUP_NID = _OpenSSLID(0)
+const _P521_GROUP_NID = _OpenSSLID(0)
 
 struct _TLSKeyShareSecret
     group::UInt16
@@ -38,50 +42,22 @@ _pem_passphrase(passphrase::AbstractString) = (C_NULL, String(passphrase))
 _pem_is_encrypted(pem::AbstractVector{UInt8})::Bool =
     findfirst(b"BEGIN ENCRYPTED PRIVATE KEY", pem) !== nothing || findfirst(b"Proc-Type: 4,ENCRYPTED", pem) !== nothing
 
-function _init_x25519_pkey_id!()::Cint
-    nid = _X25519_PKEY_ID[]
+function _openssl_id!(cache::_OpenSSLID, name::String, provider::String)::Cint
+    nid = @atomic :monotonic cache.value
     nid > 0 && return nid
-    nid = ccall((:OBJ_sn2nid, _LIBCRYPTO_PATH), Cint, (Cstring,), "X25519")
-    nid > 0 || throw(ArgumentError("failed to initialize OpenSSL X25519 provider"))
-    _X25519_PKEY_ID[] = nid
+    # Concurrent first users can resolve the same built-in identifier.
+    # Only the integer itself is shared.
+    nid = ccall((:OBJ_sn2nid, _LIBCRYPTO_PATH), Cint, (Cstring,), name)
+    nid > 0 || throw(ArgumentError("failed to initialize OpenSSL $provider provider"))
+    @atomic :monotonic cache.value = nid
     return nid
 end
 
-function _init_ed25519_pkey_id!()::Cint
-    nid = _ED25519_PKEY_ID[]
-    nid > 0 && return nid
-    nid = ccall((:OBJ_sn2nid, _LIBCRYPTO_PATH), Cint, (Cstring,), "ED25519")
-    nid > 0 || throw(ArgumentError("failed to initialize OpenSSL Ed25519 provider"))
-    _ED25519_PKEY_ID[] = nid
-    return nid
-end
-
-function _init_p256_group_nid!()::Cint
-    nid = _P256_GROUP_NID[]
-    nid > 0 && return nid
-    nid = ccall((:OBJ_sn2nid, _LIBCRYPTO_PATH), Cint, (Cstring,), "prime256v1")
-    nid > 0 || throw(ArgumentError("failed to initialize OpenSSL P-256 provider"))
-    _P256_GROUP_NID[] = nid
-    return nid
-end
-
-function _init_p384_group_nid!()::Cint
-    nid = _P384_GROUP_NID[]
-    nid > 0 && return nid
-    nid = ccall((:OBJ_sn2nid, _LIBCRYPTO_PATH), Cint, (Cstring,), "secp384r1")
-    nid > 0 || throw(ArgumentError("failed to initialize OpenSSL P-384 provider"))
-    _P384_GROUP_NID[] = nid
-    return nid
-end
-
-function _init_p521_group_nid!()::Cint
-    nid = _P521_GROUP_NID[]
-    nid > 0 && return nid
-    nid = ccall((:OBJ_sn2nid, _LIBCRYPTO_PATH), Cint, (Cstring,), "secp521r1")
-    nid > 0 || throw(ArgumentError("failed to initialize OpenSSL P-521 provider"))
-    _P521_GROUP_NID[] = nid
-    return nid
-end
+_init_x25519_pkey_id!() = _openssl_id!(_X25519_PKEY_ID, "X25519", "X25519")
+_init_ed25519_pkey_id!() = _openssl_id!(_ED25519_PKEY_ID, "ED25519", "Ed25519")
+_init_p256_group_nid!() = _openssl_id!(_P256_GROUP_NID, "prime256v1", "P-256")
+_init_p384_group_nid!() = _openssl_id!(_P384_GROUP_NID, "secp384r1", "P-384")
+_init_p521_group_nid!() = _openssl_id!(_P521_GROUP_NID, "secp521r1", "P-521")
 
 @inline function _openssl_require_nonnull(ptr::Ptr{Cvoid}, op::AbstractString)::Ptr{Cvoid}
     ptr == C_NULL && throw(_make_tls_error(String(op), Int32(0)))
