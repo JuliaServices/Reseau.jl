@@ -37,14 +37,10 @@ end
     @test TL.DeadlineExceededError === IP.DeadlineExceededError
 
     @testset "libcrypto reference for native images" begin
-        # A mutable library operand prevents the compiler from reporting
-        # which library the TLS calls need.
-        if isdefined(Core, :LazyLibraryCallback) && TL.OpenSSL_jll.libcrypto isa Base.Libc.Libdl.LazyLibrary
-            @test isconst(TL, :_LIBCRYPTO_PATH)
-            @test TL._LIBCRYPTO_PATH === TL.OpenSSL_jll.libcrypto
-        else
-            @test TL._LIBCRYPTO_PATH == TL.OpenSSL_jll.libcrypto_path
-        end
+        # TLS calls name the JLL's own binding, so a compiler sees the same
+        # library operand the JLL defines.
+        @test TL._LIBCRYPTO_PATH === TL.OpenSSL_jll.libcrypto
+        @test isconst(TL, :_LIBCRYPTO_PATH) == isconst(TL.OpenSSL_jll, :libcrypto)
     end
 
     @testset "config copy and legacy positional form" begin
