@@ -778,8 +778,8 @@ struct Listener
 end
 
 function __init__()
-    # The TLS implementation uses libcrypto directly. OpenSSL 3 initializes
-    # it on first use, so plain TCP and UDP need not load either library.
+    # Nothing here calls into OpenSSL. libcrypto initializes itself on its first
+    # call, so a program that never uses TLS does no OpenSSL work at startup.
     @static if !_LAZY_LIBCRYPTO
         global _LIBCRYPTO_PATH = OpenSSL_jll.libcrypto_path
     end
