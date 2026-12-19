@@ -239,14 +239,14 @@ state is a latched `PollWaiter` plus timer metadata:
 - `closed`: suppresses future fire/rearm after shutdown or explicit close
 """
 mutable struct TimerState
-    lock::ReentrantLock
+    lock::Base.Threads.SpinLock
     waiter::PollWaiter
     @atomic deadline_ns::Int64
     @atomic interval_ns::Int64
     @atomic seq::UInt64
     @atomic closed::Bool
     function TimerState(deadline_ns::Int64 = Int64(0), interval_ns::Int64 = Int64(0))
-        return new(ReentrantLock(), PollWaiter(), deadline_ns, interval_ns, UInt64(0), false)
+        return new(Base.Threads.SpinLock(), PollWaiter(), deadline_ns, interval_ns, UInt64(0), false)
     end
 end
 
@@ -398,11 +398,16 @@ abstract type BackendState end
 
 const _TIME_HEAP_MIN_COMPACT = 64
 
+mutable struct _FDSlot
+    @atomic reg::Union{Nothing, Registration}
+end
+
 mutable struct Poller
     lock::ReentrantLock
-    time_lock::ReentrantLock
+    time_lock::Base.Threads.SpinLock
     registrations::Dict{SysFD, Registration}
     registrations_by_token::Dict{UInt64, Registration}
+    @atomic fd_slots::Vector{_FDSlot}
     time_heap::Vector{TimeEntry}
     compact_at::Int
     shutdown_event::Base.Threads.Event
@@ -416,9 +421,10 @@ end
 function Poller()
     return Poller(
         ReentrantLock(),
-        ReentrantLock(),
+        Base.Threads.SpinLock(),
         Dict{SysFD, Registration}(),
         Dict{UInt64, Registration}(),
+        _FDSlot[],
         TimeEntry[],
         _TIME_HEAP_MIN_COMPACT,
         Base.Threads.Event(),

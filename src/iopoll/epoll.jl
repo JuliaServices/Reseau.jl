@@ -304,7 +304,7 @@ function _backend_poll_once!(state::Poller, delay_ns::Int64)::Int32
                     one::Ref{UInt64},
                     Csize_t(sizeof(UInt64))::Csize_t,
                 )::Cssize_t
-                @atomic :release epoll.wake_sig = UInt32(0)
+                @atomic epoll.wake_sig = UInt32(0)
                 continue
             end
             mode = _decode_epoll_mode(ev.events)

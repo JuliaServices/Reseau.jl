@@ -221,7 +221,7 @@ function _backend_wake!(state::Poller)::Int32
         if n == -1
             errno = Int32(Base.Libc.errno())
             errno == Int32(Base.Libc.EINTR) && continue
-            @atomic :release kqueue.wake_sig = UInt32(0)
+            @atomic kqueue.wake_sig = UInt32(0)
             return errno
         end
         break
@@ -272,7 +272,7 @@ function _backend_poll_once!(state::Poller, delay_ns::Int64)::Int32
             # always clear the coalescing latch. Leaving it set after a
             # zero-timeout poll can suppress the next real wake and strand
             # later shutdown/deadline updates behind a blocking kevent wait.
-            @atomic :release kqueue.wake_sig = UInt32(0)
+            @atomic kqueue.wake_sig = UInt32(0)
             continue
         end
         mode = _decode_event_mode(ev.filter, ev.flags)
