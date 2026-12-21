@@ -198,11 +198,12 @@ end
 #    so the poller cannot block again without first consuming it.
 # 2. Wakers publish the state they want the poller to observe *before*
 #    attempting the wake, and the poller observes it between consuming a wake
-#    and sleeping again: `shutdown!` publishes `running = false` under
-#    `state.lock`, which the poller re-acquires every cycle in
-#    `_poll_delay_ns`, and heap pushes publish `time_min_ns`, which
-#    `_poll_delay_ns` re-reads after committing its horizon (below). So state
-#    published before a failed CAS is always observed before the next sleep.
+#    and sleeping again: `shutdown!` stores `running = false` sequentially
+#    consistently before `_backend_wake!` (and the poller clears `wake_sig`
+#    sequentially consistently before re-checking `running`), and heap pushes
+#    publish `time_min_ns`, which `_poll_delay_ns` re-reads after committing
+#    its horizon (below). So state published before a failed CAS is always
+#    observed before the next sleep.
 #
 # Heap pushes run under `time_lock`, which the poller does not take unless an
 # entry is due, so the horizon handshake is lock-free: a waker stores
@@ -388,18 +389,12 @@ A stale top entry, such as a closed timer, is dropped by
 leaves zombie timers until they reach the top.
 """
 function _poll_delay_ns(state::Poller; now_ns::Int64=Int64(time_ns()))::Int64
-    deadline_ns = Int64(0)
-    lock(state.lock)
-    try
-        deadline_ns = @atomic state.time_min_ns
-        while true
-            @atomic state.poll_until_ns = deadline_ns
-            current_ns = @atomic state.time_min_ns
-            current_ns == deadline_ns && break
-            deadline_ns = current_ns
-        end
-    finally
-        unlock(state.lock)
+    deadline_ns = @atomic state.time_min_ns
+    while true
+        @atomic state.poll_until_ns = deadline_ns
+        current_ns = @atomic state.time_min_ns
+        current_ns == deadline_ns && break
+        deadline_ns = current_ns
     end
     deadline_ns == 0 && return Int64(-1)
     remaining_ns = deadline_ns - now_ns

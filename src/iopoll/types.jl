@@ -375,6 +375,18 @@ mutable struct TimeEntry
     secondary_seq::UInt64
 end
 
+abstract type BackendState end
+
+const _TIME_HEAP_MIN_COMPACT = 64
+
+# A direct-mapped cache for the most recent registrations. Indexing by token
+# bounds memory independently of the descriptor number and preserves all 64
+# bits of the generation used to reject stale kernel events.
+const _READY_CACHE_SIZE = 1024
+mutable struct _ReadySlot
+    @atomic registration::Union{Nothing,Registration}
+end
+
 """
     Poller
 
@@ -394,15 +406,12 @@ Notable fields:
 - `poll_until_ns` records the deadline currently being slept toward so that a
   newly earlier deadline can call `_backend_wake!` and shorten a blocking poll
 """
-abstract type BackendState end
-
-const _TIME_HEAP_MIN_COMPACT = 64
-
 mutable struct Poller
     lock::ReentrantLock
     time_lock::ReentrantLock
     registrations::Dict{SysFD, Registration}
     registrations_by_token::Dict{UInt64, Registration}
+    ready_cache::Vector{_ReadySlot}
     time_heap::Vector{TimeEntry}
     compact_at::Int
     shutdown_event::Base.Threads.Event
@@ -419,6 +428,7 @@ function Poller()
         ReentrantLock(),
         Dict{SysFD, Registration}(),
         Dict{UInt64, Registration}(),
+        _ReadySlot[],
         TimeEntry[],
         _TIME_HEAP_MIN_COMPACT,
         Base.Threads.Event(),
