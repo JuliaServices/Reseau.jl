@@ -239,14 +239,14 @@ state is a latched `PollWaiter` plus timer metadata:
 - `closed`: suppresses future fire/rearm after shutdown or explicit close
 """
 mutable struct TimerState
-    lock::Base.Threads.SpinLock
+    lock::ReentrantLock
     waiter::PollWaiter
     @atomic deadline_ns::Int64
     @atomic interval_ns::Int64
     @atomic seq::UInt64
     @atomic closed::Bool
     function TimerState(deadline_ns::Int64 = Int64(0), interval_ns::Int64 = Int64(0))
-        return new(Base.Threads.SpinLock(), PollWaiter(), deadline_ns, interval_ns, UInt64(0), false)
+        return new(ReentrantLock(), PollWaiter(), deadline_ns, interval_ns, UInt64(0), false)
     end
 end
 
@@ -375,6 +375,18 @@ mutable struct TimeEntry
     secondary_seq::UInt64
 end
 
+abstract type BackendState end
+
+const _TIME_HEAP_MIN_COMPACT = 64
+
+# A direct-mapped cache for the most recent registrations. Indexing by token
+# bounds memory independently of the descriptor number and preserves all 64
+# bits of the generation used to reject stale kernel events.
+const _READY_CACHE_SIZE = 1024
+mutable struct _ReadySlot
+    @atomic registration::Union{Nothing,Registration}
+end
+
 """
     Poller
 
@@ -394,20 +406,12 @@ Notable fields:
 - `poll_until_ns` records the deadline currently being slept toward so that a
   newly earlier deadline can call `_backend_wake!` and shorten a blocking poll
 """
-abstract type BackendState end
-
-const _TIME_HEAP_MIN_COMPACT = 64
-
-mutable struct _FDSlot
-    @atomic reg::Union{Nothing, Registration}
-end
-
 mutable struct Poller
     lock::ReentrantLock
-    time_lock::Base.Threads.SpinLock
+    time_lock::ReentrantLock
     registrations::Dict{SysFD, Registration}
     registrations_by_token::Dict{UInt64, Registration}
-    @atomic fd_slots::Vector{_FDSlot}
+    ready_cache::Vector{_ReadySlot}
     time_heap::Vector{TimeEntry}
     compact_at::Int
     shutdown_event::Base.Threads.Event
@@ -421,10 +425,10 @@ end
 function Poller()
     return Poller(
         ReentrantLock(),
-        Base.Threads.SpinLock(),
+        ReentrantLock(),
         Dict{SysFD, Registration}(),
         Dict{UInt64, Registration}(),
-        _FDSlot[],
+        _ReadySlot[],
         TimeEntry[],
         _TIME_HEAP_MIN_COMPACT,
         Base.Threads.Event(),

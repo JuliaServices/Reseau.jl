@@ -733,7 +733,7 @@ end
 end
 end
 
-@testset "lazy poller init and O(1) fd_slots dispatch" begin
+@testset "lazy poller and readiness cache" begin
     # A fresh process loading Reseau must not eagerly start the poller thread.
     project = dirname(Base.active_project())
     out = read(
@@ -742,28 +742,36 @@ end
     )
     @test strip(out) == "false"
 
-    # Lock-free fd_slots table handles dense fds, growth, stale tokens, and shutdown cleanup.
     state = IP.Poller()
-    reg_lo = IP._new_registration(IP.SysFD(5), IP._pack_fd_token(IP.SysFD(5), UInt64(1)), IP.PollMode.READ)
-    reg_hi = IP._new_registration(IP.SysFD(300), IP._pack_fd_token(IP.SysFD(300), UInt64(2)), IP.PollMode.READ)
-    IP._set_fd_slot_locked!(state, IP.SysFD(5), reg_lo)
-    IP._set_fd_slot_locked!(state, IP.SysFD(300), reg_hi)
-    @static if IP._USE_FD_SLOTS
-        slots = @atomic :acquire state.fd_slots
-        @test length(slots) >= 301
-        @test (@atomic :acquire slots[6].reg) === reg_lo
-        @test (@atomic :acquire slots[301].reg) === reg_hi
-        # Fast dispatch delivers READY without acquiring state.lock and ignores stale tokens.
-        stale = IP.PollEvent(IP.SysFD(5), IP._pack_fd_token(IP.SysFD(5), UInt64(99)), IP.PollMode.READ, false)
-        IP._dispatch_ready_event!(state, stale)
-        @test (@atomic :acquire reg_lo.read_waiter.state) === nothing
-        fresh = IP.PollEvent(IP.SysFD(5), reg_lo.token, IP.PollMode.READ, false)
-        IP._dispatch_ready_event!(state, fresh)
-        @test (@atomic :acquire reg_lo.read_waiter.state) === IP._POLLWAKE_READY
-        @test (@allocated IP._dispatch_ready_event!(state, fresh)) == 0
+    @test isempty(state.ready_cache)
+    IP._init_ready_cache!(state)
+    @static if !Sys.iswindows()
+        first = IP._new_registration(IP.SysFD(5), UInt64(1), IP.PollMode.READ)
+        token = first.token + UInt64(IP._READY_CACHE_SIZE)
+        other = IP._new_registration(IP.SysFD(6), token, IP.PollMode.READ)
+        state.registrations_by_token[first.token] = first
+        slot = state.ready_cache[IP._ready_index(token)]
+        @atomic :release slot.registration = other
+        # A collision still delivers readiness to the displaced registration.
+        IP._dispatch_ready_event!(state, IP.PollEvent(first.fd, first.token, IP.PollMode.READ, false))
+        @test (@atomic :acquire first.read_waiter.state) === IP._POLLWAKE_READY
+        @test (@atomic :acquire other.read_waiter.state) === nothing
+        delete!(state.registrations_by_token, first.token)
+        IP._uncache_locked!(state, first)
+        @test (@atomic :acquire slot.registration) === other
+        @test IP._ready_registration(state, first.token) === nothing
+
+        IP._dispatch_ready_event!(state, IP.PollEvent(first.fd, token, IP.PollMode.READ, true))
+        @test !(@atomic :acquire other.event_err)
+        ready = IP.PollEvent(other.fd, token, IP.PollMode.READ, true)
+        IP._dispatch_ready_event!(state, ready)
+        @test (@atomic :acquire other.read_waiter.state) === IP._POLLWAKE_READY
+        @test (@atomic :acquire other.event_err)
+        @test (@allocated IP._dispatch_ready_event!(state, ready)) == 0
+        IP._uncache_locked!(state, other)
+        @test IP._ready_registration(state, token) === nothing
     end
 
-    # Lock-free _poll_delay_ns does not allocate and does not contend on state.lock.
     @test IP._poll_delay_ns(state) == Int64(-1)
     @test (@allocated IP._poll_delay_ns(state)) == 0
 end

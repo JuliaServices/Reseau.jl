@@ -134,6 +134,7 @@ function init!()::Poller
         end
         _runtime_supported() || throw(ArgumentError("iopoll backend is currently supported on macOS, Linux, and Windows"))
         new_state = Poller()
+        _init_ready_cache!(new_state)
         errno = _backend_init!(new_state)
         errno == Int32(0) || _throw_errno("iopoll backend init", errno)
         @atomic new_state.running = true
@@ -154,6 +155,28 @@ function init!()::Poller
     finally
         unlock(POLLER_LOCK)
     end
+end
+
+# Allocate only for a running readiness backend. Never resize the table once
+# the poller is visible. IOCP dispatches completions by OVERLAPPED instead.
+function _init_ready_cache!(state::Poller)
+    @static if !Sys.iswindows()
+        state.ready_cache = [_ReadySlot(nothing) for _ in 1:_READY_CACHE_SIZE]
+    end
+    return nothing
+end
+
+@inline _ready_index(token::UInt64) = Int(token & UInt64(_READY_CACHE_SIZE - 1)) + 1
+
+# Only writers holding state.lock update slots. A collision can evict an
+# active registration, so misses always consult the authoritative dictionary.
+@inline function _uncache_locked!(state::Poller, reg::Registration)
+    isempty(state.ready_cache) && return nothing
+    slot = state.ready_cache[_ready_index(reg.token)]
+    if (@atomic :monotonic slot.registration) === reg
+        @atomic :release slot.registration = nothing
+    end
+    return nothing
 end
 
 """
@@ -188,7 +211,7 @@ function shutdown!()
         try
             append!(registrations, values(state.registrations))
             for registration in registrations
-                _set_fd_slot_locked!(state, registration.fd, nothing)
+                _uncache_locked!(state, registration)
                 @atomic :release registration.pollstate.registration = nothing
             end
             empty!(state.registrations)
@@ -263,41 +286,6 @@ Returns the created `Registration`.
 Throws `ArgumentError` if `mode` is empty, or `SystemError` if the descriptor is
 already registered or the backend registration syscall fails.
 """
-const _FD_SLOT_LIMIT = 1_048_576
-const _USE_FD_SLOTS = Sys.islinux() || (!Sys.iswindows() && Sys.WORD_SIZE == 64)
-
-@inline function _pack_fd_token(fd::SysFD, seq::UInt64)::UInt64
-    @static if _USE_FD_SLOTS
-        return (seq << 24) | (UInt64(UInt32(fd)) & UInt64(0x00ff_ffff))
-    else
-        return seq
-    end
-end
-
-function _set_fd_slot_locked!(state::Poller, fd::SysFD, reg::Union{Nothing, Registration})
-    @static if _USE_FD_SLOTS
-        idx = Int(fd) + 1
-        if 1 <= idx <= _FD_SLOT_LIMIT
-            slots = @atomic :acquire state.fd_slots
-            if idx > length(slots)
-                reg === nothing && return nothing
-                newlen = max(idx, max(64, length(slots) * 2))
-                newslots = Vector{_FDSlot}(undef, newlen)
-                @inbounds for i in 1:length(slots)
-                    newslots[i] = slots[i]
-                end
-                @inbounds for i in (length(slots) + 1):newlen
-                    newslots[i] = _FDSlot(i == idx ? reg : nothing)
-                end
-                @atomic :release state.fd_slots = newslots
-                return nothing
-            end
-            @atomic :release (@inbounds slots[idx]).reg = reg
-        end
-    end
-    return nothing
-end
-
 function register!(fd::SysFD; mode::PollMode.T = PollMode.READWRITE, pollstate::Union{Nothing, PollState} = nothing)::Registration
     _mode_is_empty(mode) && throw(ArgumentError("register! requires READ and/or WRITE mode"))
     state = init!()
@@ -310,25 +298,22 @@ function register!(fd::SysFD; mode::PollMode.T = PollMode.READWRITE, pollstate::
         (@atomic :acquire state.running) || throw(SystemError("iopoll register", Int(Base.Libc.EBADF)))
         existing = get(state.registrations, sysfd, nothing)
         existing === nothing || throw(SystemError("iopoll register", Int(Base.Libc.EEXIST)))
-        token = _pack_fd_token(sysfd, _next_token!(state))
-        reg = _new_registration(sysfd, token, mode)
-        if pollstate !== nothing
-            reg.pollstate = pollstate::PollState
-        end
-        # Publish `fd_slots` before registering with the kernel so `epoll_ctl` /
-        # `kevent` establishes a happens-before edge before any readiness event
-        # carrying `token` can be dispatched lock-free on the poller thread.
-        _set_fd_slot_locked!(state, sysfd, reg)
+        token = _next_token!(state)
         errno = _backend_open_fd!(state, sysfd, mode, token)
         if errno == Int32(0)
-            registration = reg
-            reg.pollstate.sysfd = sysfd
-            reg.pollstate.token = token
-            state.registrations[sysfd] = reg
-            state.registrations_by_token[token] = reg
-            @atomic :release reg.pollstate.registration = reg
-        else
-            _set_fd_slot_locked!(state, sysfd, nothing)
+            registration = _new_registration(sysfd, token, mode)
+            if pollstate !== nothing
+                registration.pollstate = pollstate::PollState
+            end
+            registration.pollstate.sysfd = sysfd
+            registration.pollstate.token = token
+            state.registrations[sysfd] = registration
+            state.registrations_by_token[token] = registration
+            @atomic :release registration.pollstate.registration = registration
+            if !isempty(state.ready_cache)
+                slot = state.ready_cache[_ready_index(token)]
+                @atomic :release slot.registration = registration
+            end
         end
     finally
         unlock(state.lock)
@@ -360,7 +345,7 @@ function deregister!(fd::SysFD)
         registration = pop!(state.registrations, sysfd, nothing)
         if registration !== nothing
             delete!(state.registrations_by_token, registration.token)
-            _set_fd_slot_locked!(state, sysfd, nothing)
+            _uncache_locked!(state, registration)
             @atomic :release registration.pollstate.registration = nothing
             _remove_deadlines!(state, registration.pollstate)
         end
@@ -404,7 +389,7 @@ function deregister!(pd::PollState)
         registered === current || return nothing
         delete!(state.registrations, pd.sysfd)
         delete!(state.registrations_by_token, current.token)
-        _set_fd_slot_locked!(state, pd.sysfd, nothing)
+        _uncache_locked!(state, current)
         @atomic :release pd.registration = nothing
         _remove_deadlines!(state, pd)
         errno = _backend_close_fd!(state, pd.sysfd)
@@ -447,45 +432,28 @@ function arm_waiter!(registration::Registration, mode::PollMode.T)
     return nothing
 end
 
-"""
-    _dispatch_ready_event!(state, event)
-
-Route decoded backend events to registered waiter(s).
-"""
-function _dispatch_ready_event!(state::Poller, event::PollEvent)
-    @static if _USE_FD_SLOTS
-        # O(1) lock-free dispatch via dense fd table; avoids taking `state.lock`
-        # and hashing `registrations_by_token` on every ready descriptor event.
-        idx = Int(event.token & UInt64(0x00ff_ffff)) + 1
-        if 1 <= idx <= _FD_SLOT_LIMIT
-            slots = @atomic :acquire state.fd_slots
-            if idx <= length(slots)
-                reg = @atomic :acquire (@inbounds slots[idx]).reg
-                if reg !== nothing && reg.token == event.token
-                    if !_is_valid_fd(event.fd) || reg.fd == event.fd
-                        event.errored && (@atomic :release reg.event_err = true)
-                        _notify_registration!(reg, event.mode, PollWakeReason.READY)
-                    end
-                    return nothing
-                end
-            end
-        end
+@inline function _ready_registration(state::Poller, token::UInt64)
+    if !isempty(state.ready_cache)
+        slot = state.ready_cache[_ready_index(token)]
+        reg = @atomic :acquire slot.registration
+        reg !== nothing && reg.token == token && return reg
     end
-    registration = nothing
+    # A socket may become ready during registration, before the new slot is
+    # published. Waiting for the writer here preserves that first event.
     lock(state.lock)
     try
-        registration = get(state.registrations_by_token, event.token, nothing)
-        if registration === nothing
-            return nothing
-        end
-        if _is_valid_fd(event.fd)
-            registration.fd == event.fd || return nothing
-        end
-        event.errored && (@atomic :release registration.event_err = true)
+        return get(state.registrations_by_token, token, nothing)
     finally
         unlock(state.lock)
     end
-    _notify_registration!(registration::Registration, event.mode, PollWakeReason.READY)
+end
+
+function _dispatch_ready_event!(state::Poller, event::PollEvent)
+    reg = _ready_registration(state, event.token)
+    reg === nothing && return nothing
+    _is_valid_fd(event.fd) && reg.fd != event.fd && return nothing
+    event.errored && (@atomic :release reg.event_err = true)
+    _notify_registration!(reg, event.mode, PollWakeReason.READY)
     return nothing
 end
 
@@ -590,14 +558,8 @@ end
 
 function __init__()
     _POLLER_THREAD_ENTRY_C[] = @cfunction(_poller_thread_entry, Ptr{Cvoid}, (Ptr{Cvoid},))
-    if _is_generating_output()
-        atexit(shutdown!)
-        POLLER[] = Poller()
-    else
-        # Initialize the runtime poller lazily on first use across all platforms
-        # to avoid spawning a background OS thread during module load.
-        POLLER[] = Poller()
-    end
-    @assert isassigned(POLLER)
+    _is_generating_output() && atexit(shutdown!)
+    # Start the native poller thread only on the first call to init!().
+    POLLER[] = Poller()
     return nothing
 end
