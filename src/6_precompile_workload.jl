@@ -168,9 +168,16 @@ function _pc_wait_task_done(task::Task, timeout_s::Float64 = Float64(_PC_OP_TIME
     return nothing
 end
 
-function _pc_workload_enabled(name::AbstractString)::Bool
+function _pc_trim_build()::Bool
+    opts = Base.JLOptions()
+    return hasfield(Base.JLOptions, :trim) && getfield(opts, :trim) != 0
+end
+
+function _pc_workload_enabled(name::AbstractString; trim_build::Bool = _pc_trim_build())::Bool
     only = strip(get(ENV, "RESEAU_PRECOMPILE_ONLY", ""))
-    isempty(only) && return true
+    if isempty(only)
+        return !trim_build
+    end
     for part in split(only, ',')
         strip(part) == name && return true
     end
@@ -881,6 +888,14 @@ function _pc_compile_unbounded_dials!()::Nothing
 end
 
 function _pc_run_precompile_workloads!()::Nothing
+    # Under `juliac --trim`, executing live loopback sockets, TLS handshakes,
+    # and poller threads during precompile can leak OS handles or stall
+    # sandboxed AOT image builds unless explicitly opted in via
+    # `RESEAU_PRECOMPILE_ONLY`. Keep compile-only precompile hints active.
+    if _pc_trim_build() && isempty(strip(get(ENV, "RESEAU_PRECOMPILE_ONLY", "")))
+        _pc_compile_unbounded_dials!()
+        return nothing
+    end
     IP.__init__()
     @assert isassigned(IP.POLLER)
     try
