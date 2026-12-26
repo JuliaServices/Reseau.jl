@@ -733,6 +733,88 @@ end
 end
 end
 
+@static if !Sys.iswindows()
+# Registers a writable socket over and over while holding the poller lock. Each
+# round first wakes the poller thread with an event on another socket, then
+# registers after a varying delay, so the new event sometimes arrives while
+# `register!` is still running. Returns the number of rounds whose event was
+# delivered. The poller never needs the lock here, as `rounds` is below the size
+# of `ready_cache` and no registration displaces another.
+function _register_ready_socket_rounds(rounds::Int)::Int
+    IP.shutdown!()
+    state = IP.init!()
+    fds = zeros(Cint, 4)
+    for i in (1, 3)
+        # AF_UNIX and SOCK_STREAM are 1 on Linux, macOS, and FreeBSD.
+        rc = GC.@preserve fds @ccall socketpair(1::Cint, 1::Cint, 0::Cint, pointer(fds, i)::Ptr{Cint})::Cint
+        rc == 0 || throw(SystemError("socketpair"))
+    end
+    busy, busy_peer, fd = fds
+    byte = Ref(0x01)
+    delivered = 0
+    lock(state.lock)
+    try
+        IP.register!(busy)
+        for i in 1:rounds
+            @ccall write(busy_peer::Cint, byte::Ref{UInt8}, 1::Csize_t)::Cssize_t
+            @ccall read(busy::Cint, byte::Ref{UInt8}, 1::Csize_t)::Cssize_t
+            start = time_ns()
+            while time_ns() - start < 100 * (i % 200)
+            end
+            waiter = IP.register!(fd).write_waiter
+            ready() = (@atomic :acquire waiter.state) === IP._POLLWAKE_READY
+            start = time_ns()
+            while !ready() && time_ns() - start < 1_000_000
+                GC.safepoint()
+            end
+            ready() || Base.timedwait(ready, 30.0; pollint = 0.001)
+            ready() || break
+            delivered += 1
+            IP.deregister!(fd)
+        end
+    finally
+        unlock(state.lock)
+        IP.shutdown!()
+        foreach(x -> @ccall(close(x::Cint)::Cint), fds)
+    end
+    return delivered
+end
+
+@testset "a new registration is dispatched without the poller lock" begin
+    @test IP._READY_CACHE_SIZE > 900
+    for _ in 1:3
+        delivered = _register_ready_socket_rounds(900)
+        @test delivered == 900
+        delivered == 900 || break
+    end
+end
+
+@testset "a refused registration leaves nothing published" begin
+    IP.shutdown!()
+    state = IP.init!()
+    pd = IP.PollState(IP.SysFD(5), UInt64(17))
+    # This process has no such descriptor, so the kernel refuses it.
+    bad = IP.SysFD(typemax(Cint))
+    try
+        @test_throws SystemError IP.register!(bad; pollstate = pd)
+        @test isempty(state.registrations)
+        @test isempty(state.registrations_by_token)
+        @test all(slot -> (@atomic slot.registration) === nothing, state.ready_cache)
+        @test IP.current_registration(pd) === nothing
+        @test (pd.sysfd, pd.token) == (IP.SysFD(5), UInt64(17))
+        # A second attempt fails the same way instead of reporting a duplicate.
+        err = try
+            IP.register!(bad; pollstate = pd)
+        catch e
+            e
+        end
+        @test err isa SystemError && err.errnum == Base.Libc.EBADF
+    finally
+        IP.shutdown!()
+    end
+end
+end
+
 @testset "lazy poller and readiness cache" begin
     # A fresh process loading Reseau must not eagerly start the poller thread.
     project = dirname(Base.active_project())

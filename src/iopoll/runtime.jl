@@ -290,36 +290,43 @@ function register!(fd::SysFD; mode::PollMode.T = PollMode.READWRITE, pollstate::
     _mode_is_empty(mode) && throw(ArgumentError("register! requires READ and/or WRITE mode"))
     state = init!()
     sysfd = fd
-    token = UInt64(0)
-    registration = nothing
-    errno = Int32(0)
     lock(state.lock)
     try
         (@atomic :acquire state.running) || throw(SystemError("iopoll register", Int(Base.Libc.EBADF)))
         existing = get(state.registrations, sysfd, nothing)
         existing === nothing || throw(SystemError("iopoll register", Int(Base.Libc.EEXIST)))
         token = _next_token!(state)
-        errno = _backend_open_fd!(state, sysfd, mode, token)
-        if errno == Int32(0)
-            registration = _new_registration(sysfd, token, mode)
-            if pollstate !== nothing
-                registration.pollstate = pollstate::PollState
-            end
-            registration.pollstate.sysfd = sysfd
-            registration.pollstate.token = token
+        registration = _new_registration(sysfd, token, mode)
+        pollstate === nothing || (registration.pollstate = pollstate::PollState)
+        pd = registration.pollstate
+        accepted = false
+        try
+            # A new socket is usually writable at once, so the backend can report
+            # it before this function returns. Publishing the registration first
+            # lets the poller thread find it without waiting for `state.lock`.
             state.registrations[sysfd] = registration
             state.registrations_by_token[token] = registration
-            @atomic :release registration.pollstate.registration = registration
             if !isempty(state.ready_cache)
                 slot = state.ready_cache[_ready_index(token)]
                 @atomic :release slot.registration = registration
             end
+            errno = _backend_open_fd!(state, sysfd, mode, token)
+            errno == Int32(0) || _throw_errno("iopoll register", errno)
+            accepted = true
+        finally
+            if !accepted
+                _uncache_locked!(state, registration)
+                delete!(state.registrations_by_token, token)
+                delete!(state.registrations, sysfd)
+            end
         end
+        pd.sysfd = sysfd
+        pd.token = token
+        @atomic :release pd.registration = registration
+        return registration
     finally
         unlock(state.lock)
     end
-    errno == Int32(0) || _throw_errno("iopoll register", errno)
-    return registration::Registration
 end
 
 """
@@ -438,8 +445,7 @@ end
         reg = @atomic :acquire slot.registration
         reg !== nothing && reg.token == token && return reg
     end
-    # A socket may become ready during registration, before the new slot is
-    # published. Waiting for the writer here preserves that first event.
+    # Another registration can own this token's slot, so look in the full table.
     lock(state.lock)
     try
         return get(state.registrations_by_token, token, nothing)
