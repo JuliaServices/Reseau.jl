@@ -22,8 +22,14 @@ end
     return Sys.isapple() || Sys.islinux() || Sys.iswindows() || Sys.isfreebsd()
 end
 
-function _new_registration(fd::SysFD, token::UInt64, mode::PollMode.T)::Registration
-    return Registration(fd, token, mode, PollWaiter(), PollWaiter(), false)
+function _new_registration(
+        fd::SysFD,
+        token::UInt64,
+        mode::PollMode.T,
+        pollstate::Union{Nothing, PollState} = nothing,
+    )::Registration
+    pd = pollstate === nothing ? PollState(fd, token) : pollstate
+    return Registration(fd, token, mode, PollWaiter(), PollWaiter(), false, pd)
 end
 
 """
@@ -289,44 +295,44 @@ already registered or the backend registration syscall fails.
 function register!(fd::SysFD; mode::PollMode.T = PollMode.READWRITE, pollstate::Union{Nothing, PollState} = nothing)::Registration
     _mode_is_empty(mode) && throw(ArgumentError("register! requires READ and/or WRITE mode"))
     state = init!()
-    sysfd = fd
     lock(state.lock)
     try
         (@atomic :acquire state.running) || throw(SystemError("iopoll register", Int(Base.Libc.EBADF)))
-        existing = get(state.registrations, sysfd, nothing)
-        existing === nothing || throw(SystemError("iopoll register", Int(Base.Libc.EEXIST)))
-        token = _next_token!(state)
-        registration = _new_registration(sysfd, token, mode)
-        pollstate === nothing || (registration.pollstate = pollstate::PollState)
-        pd = registration.pollstate
-        accepted = false
-        try
-            # A new socket is usually writable at once, so the backend can report
-            # it before this function returns. Publishing the registration first
-            # lets the poller thread find it without waiting for `state.lock`.
-            state.registrations[sysfd] = registration
-            state.registrations_by_token[token] = registration
-            if !isempty(state.ready_cache)
-                slot = state.ready_cache[_ready_index(token)]
-                @atomic :release slot.registration = registration
-            end
-            errno = _backend_open_fd!(state, sysfd, mode, token)
-            errno == Int32(0) || _throw_errno("iopoll register", errno)
-            accepted = true
-        finally
-            if !accepted
-                _uncache_locked!(state, registration)
-                delete!(state.registrations_by_token, token)
-                delete!(state.registrations, sysfd)
-            end
-        end
-        pd.sysfd = sysfd
-        pd.token = token
-        @atomic :release pd.registration = registration
-        return registration
+        haskey(state.registrations, fd) && throw(SystemError("iopoll register", Int(Base.Libc.EEXIST)))
+        reg = _new_registration(fd, _next_token!(state), mode, pollstate)
+        return _register_locked!(_backend_open_fd!, state, reg)
     finally
         unlock(state.lock)
     end
+end
+
+# A socket can be writable as soon as the kernel starts watching it. Publish
+# the waiters first so the poller can latch that event without taking state.lock.
+function _register_locked!(open_fd!::F, state::Poller, reg::Registration) where {F}
+    fd, token = reg.fd, reg.token
+    slot = isempty(state.ready_cache) ? nothing : state.ready_cache[_ready_index(token)]
+    # All slot writers hold state.lock, so a displaced registration stays
+    # valid until we either commit or restore it.
+    previous = slot === nothing ? nothing : (@atomic :monotonic slot.registration)
+    try
+        state.registrations[fd] = reg
+        state.registrations_by_token[token] = reg
+        slot === nothing || (@atomic :release slot.registration = reg)
+        errno = open_fd!(state, fd, reg.mode, token)
+        errno == 0 || _throw_errno("iopoll register", errno)
+    catch
+        slot === nothing || (@atomic :release slot.registration = previous)
+        delete!(state.registrations_by_token, token)
+        delete!(state.registrations, fd)
+        rethrow()
+    end
+    # Readiness dispatch only touches reg. Expose it to descriptor operations
+    # through the caller's PollState once the backend has accepted the socket.
+    pd = reg.pollstate
+    pd.sysfd = fd
+    pd.token = token
+    @atomic :release pd.registration = reg
+    return reg
 end
 
 """

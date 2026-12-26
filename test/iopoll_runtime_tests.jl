@@ -734,85 +734,81 @@ end
 end
 
 @static if !Sys.iswindows()
-# Registers a writable socket over and over while holding the poller lock. Each
-# round first wakes the poller thread with an event on another socket, then
-# registers after a varying delay, so the new event sometimes arrives while
-# `register!` is still running. Returns the number of rounds whose event was
-# delivered. The poller never needs the lock here, as `rounds` is below the size
-# of `ready_cache` and no registration displaces another.
-function _register_ready_socket_rounds(rounds::Int)::Int
+@testset "the poller can deliver readiness before registration returns" begin
     IP.shutdown!()
     state = IP.init!()
-    fds = zeros(Cint, 4)
-    for i in (1, 3)
-        # AF_UNIX and SOCK_STREAM are 1 on Linux, macOS, and FreeBSD.
-        rc = GC.@preserve fds @ccall socketpair(1::Cint, 1::Cint, 0::Cint, pointer(fds, i)::Ptr{Cint})::Cint
-        rc == 0 || throw(SystemError("socketpair"))
-    end
-    busy, busy_peer, fd = fds
-    byte = Ref(0x01)
-    delivered = 0
-    lock(state.lock)
+    fd, peer = _el_socketpair_stream()
     try
-        IP.register!(busy)
-        for i in 1:rounds
-            @ccall write(busy_peer::Cint, byte::Ref{UInt8}, 1::Csize_t)::Cssize_t
-            @ccall read(busy::Cint, byte::Ref{UInt8}, 1::Csize_t)::Cssize_t
-            start = time_ns()
-            while time_ns() - start < 100 * (i % 200)
+        pd = IP.PollState()
+        reg = lock(state.lock) do
+            pending = IP._new_registration(fd, IP._next_token!(state), IP.PollMode.WRITE, pd)
+            IP._register_locked!(state, pending) do poller, socket, mode, token
+                errno = IP._backend_open_fd!(poller, socket, mode, token)
+                errno == 0 || return errno
+                # Hold registration open until the real poller delivers the
+                # first event. A locked lookup cannot finish until we return.
+                ready() = (@atomic :acquire pending.write_waiter.state) === IP._POLLWAKE_READY
+                @test Base.timedwait(ready, 30.0) == :ok
+                @test IP.current_registration(pd) === nothing
+                @test (pd.sysfd, pd.token) == (IP.INVALID_FD, 0)
+                return errno
             end
-            waiter = IP.register!(fd).write_waiter
-            ready() = (@atomic :acquire waiter.state) === IP._POLLWAKE_READY
-            start = time_ns()
-            while !ready() && time_ns() - start < 1_000_000
-                GC.safepoint()
-            end
-            ready() || Base.timedwait(ready, 30.0; pollint = 0.001)
-            ready() || break
-            delivered += 1
-            IP.deregister!(fd)
         end
+        @test IP.current_registration(pd) === reg
+        @test (pd.sysfd, pd.token) == (fd, reg.token)
     finally
-        unlock(state.lock)
         IP.shutdown!()
-        foreach(x -> @ccall(close(x::Cint)::Cint), fds)
-    end
-    return delivered
-end
-
-@testset "a new registration is dispatched without the poller lock" begin
-    @test IP._READY_CACHE_SIZE > 900
-    for _ in 1:3
-        delivered = _register_ready_socket_rounds(900)
-        @test delivered == 900
-        delivered == 900 || break
+        _el_close_fd(fd)
+        _el_close_fd(peer)
     end
 end
+end
 
-@testset "a refused registration leaves nothing published" begin
+@testset "a refused registration preserves the caller and existing registrations" begin
     IP.shutdown!()
     state = IP.init!()
     pd = IP.PollState(IP.SysFD(5), UInt64(17))
-    # This process has no such descriptor, so the kernel refuses it.
-    bad = IP.SysFD(typemax(Cint))
+    # A null handle on Windows, an out-of-range descriptor on Unix.
+    bad = Sys.iswindows() ? IP.SysFD(0) : typemax(Cint)
+    fd, peer = _el_socketpair_stream()
     try
         @test_throws SystemError IP.register!(bad; pollstate = pd)
         @test isempty(state.registrations)
         @test isempty(state.registrations_by_token)
         @test all(slot -> (@atomic slot.registration) === nothing, state.ready_cache)
-        @test IP.current_registration(pd) === nothing
-        @test (pd.sysfd, pd.token) == (IP.SysFD(5), UInt64(17))
-        # A second attempt fails the same way instead of reporting a duplicate.
+
+        live = IP.register!(fd; mode = IP.PollMode.READ)
+        if !isempty(state.ready_cache)
+            # Make the next attempt collide with the live socket.
+            @atomic state.next_token = live.token + UInt64(length(state.ready_cache) - 1)
+        end
         err = try
             IP.register!(bad; pollstate = pd)
         catch e
             e
         end
         @test err isa SystemError && err.errnum == Base.Libc.EBADF
+        @test IP.current_registration(pd) === nothing
+        @test (pd.sysfd, pd.token) == (IP.SysFD(5), UInt64(17))
+        @test only(values(state.registrations)) === live
+        @test only(values(state.registrations_by_token)) === live
+        @static if Sys.iswindows()
+            @test only(values(state.backend_state.by_fd)).token == live.token
+            @test all(r -> r.token == live.token, values(state.backend_state.by_ptr))
+        else
+            # The displaced socket must still receive events without the lock.
+            lock(state.lock) do
+                _el_write_byte(peer, 0x42)
+                ready() = (@atomic :acquire live.read_waiter.state) === IP._POLLWAKE_READY
+                @test Base.timedwait(ready, 30.0) == :ok
+            end
+            @test _el_read_byte(fd) == 0x42
+        end
     finally
         IP.shutdown!()
+        _el_close_fd(fd)
+        _el_close_fd(peer)
     end
-end
 end
 
 @testset "lazy poller and readiness cache" begin
