@@ -217,7 +217,14 @@ end
         valid_state = TLN._TLS13ServerHandshakeState(server_config)
         try
             valid_hello = TLN._tls13_client_hello(client_config)
-            @test TLN._tls13_set_client_hello!(valid_state, TLN._marshal_client_hello(valid_hello)) === nothing
+            raw = TLN._marshal_client_hello(valid_hello)
+            parsed = TLN._unmarshal_handshake_message_or_fail(view(raw, :))
+            @test TLN._tls13_set_client_hello!(valid_state, raw, parsed) === nothing
+            @test valid_state.client_hello === parsed
+            @test valid_state.client_hello_raw === raw
+            @test parsed.original == raw && parsed.original !== raw
+            parsed.early_data = true
+            @test_throws TLN._TLSAlertError TLN._tls13_set_client_hello!(valid_state, raw, parsed)
         finally
             TLN._securezero_tls13_server_handshake_state!(valid_state)
         end

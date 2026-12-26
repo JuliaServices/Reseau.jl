@@ -1752,7 +1752,15 @@ function _unmarshal_handshake_message(
 )::Union{_HandshakeMessage, Nothing}
     raw = _copy_valid_handshake_frame(data)
     raw === nothing && return nothing
+    return _parse_handshake_frame(raw, transcript, tls_version)
+end
 
+# Both entry points validate the frame and take ownership of its bytes.
+function _parse_handshake_frame(
+    raw::Vector{UInt8},
+    transcript::Union{Nothing, _TranscriptHash},
+    tls_version::UInt16,
+)::Union{_HandshakeMessage, Nothing}
     handshake_type = raw[1]
     msg = if handshake_type == _HANDSHAKE_TYPE_CLIENT_HELLO
         _unmarshal_client_hello(raw)
@@ -1812,7 +1820,7 @@ function _unmarshal_handshake_message_or_fail(
     raw = _copy_valid_handshake_frame(data)
     raw === nothing && _tls_fail(_TLS_ALERT_DECODE_ERROR, "tls: malformed handshake message")
     handshake_type = raw[1]
-    msg = _unmarshal_handshake_message(raw, transcript, tls_version)
+    msg = _parse_handshake_frame(raw, transcript, tls_version)
     if msg === nothing
         _tls_has_handshake_unmarshaller(handshake_type) &&
             _tls_fail(_TLS_ALERT_DECODE_ERROR, "tls: malformed handshake message")

@@ -381,8 +381,11 @@ function _tls13_illegal_client_hello_change(client_hello::_ClientHelloMsg, first
             filter(_tls13_hrr_fixed_extension, first_hello.extensions)
 end
 
-function _tls13_set_client_hello!(state::_TLS13ServerHandshakeState, raw::Vector{UInt8})::Nothing
-    parsed = _unmarshal_handshake_message_or_fail(raw)
+function _tls13_set_client_hello!(
+    state::_TLS13ServerHandshakeState,
+    raw::Vector{UInt8},
+    parsed::_HandshakeMessage = _unmarshal_handshake_message_or_fail(raw),
+)::Nothing
     parsed isa _ClientHelloMsg ||
         _tls_fail(_TLS_ALERT_UNEXPECTED_MESSAGE, "tls13 server handshake expected ClientHello")
     client_hello = parsed::_ClientHelloMsg

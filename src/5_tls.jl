@@ -1696,7 +1696,7 @@ function _native_tls_auto_server_handshake!(conn::Conn)::Nothing
     if negotiated_version == TLS1_3_VERSION
         state13 = _TLS13ServerHandshakeState(conn.config)
         try
-            _tls13_set_client_hello!(state13, raw_client_hello)
+            _tls13_set_client_hello!(state13, raw_client_hello, client_hello)
             _server_handshake_tls13_after_client_hello!(state13, io13, conn.config)
             _finish_native_tls13_server_handshake!(conn, state13)
         finally
@@ -1709,7 +1709,7 @@ function _native_tls_auto_server_handshake!(conn::Conn)::Nothing
     state12 = _TLS12ServerHandshakeState(conn.config)
     try
         state12.send_downgrade_canary = true
-        _tls12_set_client_hello!(state12, raw_client_hello)
+        _tls12_set_client_hello!(state12, client_hello)
         _server_handshake_tls12_after_client_hello!(state12, io12, conn.config, raw_client_hello)
         _finish_native_tls12_server_handshake!(conn, state12)
     finally
