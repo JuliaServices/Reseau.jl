@@ -764,6 +764,29 @@ end
 end
 end
 
+@static if Sys.isapple()
+@testset "kqueue removes a read filter when the write filter fails" begin
+    IP.shutdown!()
+    state = IP.init!()
+    # Another kqueue supports EVFILT_READ but rejects EVFILT_WRITE.
+    fd = @ccall kqueue()::Cint
+    @test fd >= 0
+    try
+        @test_throws SystemError IP.register!(IP.INVALID_FD)
+        @test_throws SystemError IP.register!(fd; mode = IP.PollMode.READWRITE)
+        @test !haskey(state.registrations, fd)
+        change = Ref(IP._make_kevent(UInt(fd), IP.EVFILT_READ, IP.EV_DELETE, UInt32(0), 0, C_NULL))
+        rc = @ccall kevent(state.backend_state.kq::Cint, change::Ref{IP.Kevent}, 1::Cint,
+            C_NULL::Ptr{IP.Kevent}, 0::Cint, C_NULL::Ptr{IP.Timespec})::Cint
+        err = Base.Libc.errno()
+        @test rc == -1 && err == Base.Libc.ENOENT
+    finally
+        @ccall close(fd::Cint)::Cint
+        IP.shutdown!()
+    end
+end
+end
+
 @testset "a refused registration preserves the caller and existing registrations" begin
     IP.shutdown!()
     state = IP.init!()
