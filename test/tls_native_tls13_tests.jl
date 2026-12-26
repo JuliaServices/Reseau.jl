@@ -901,6 +901,58 @@ end
         end
     end
 
+    @testset "server flights preserve records and flush before a fatal alert" begin
+        listener, client_tcp, server_tcp = _open_tcp_pair()
+        client, server, _, _ = _tls13_record_state_pair()
+        try
+            io = TLN._TLS13HandshakeRecordIO(server_tcp, server)
+            peer = TLN._TLS13HandshakeRecordIO(client_tcp, client)
+            small = TLN._marshal_finished(TLN._FinishedMsg(fill(0x42, 32)))
+            TLN._with_server_flight(io) do flight
+                TLN._write_handshake_bytes!(flight, small)
+                TLN._write_handshake_bytes!(flight, small)
+                @test server.write_cipher.seq == 2
+                _assert_no_pending_tcp_bytes(client_tcp)
+            end
+            @test TLN._read_handshake_bytes!(peer) == small
+            @test TLN._read_handshake_bytes!(peer) == small
+
+            cert = TLN._CertificateMsgTLS13()
+            cert.certificates = [fill(0x01, TLN._TLS13_MAX_PLAINTEXT)]
+            large = TLN._marshal_certificate_tls13(cert)
+            reader = Threads.@spawn TLN._read_handshake_bytes!(peer)
+            @test_throws TLN._TLSAlertError TLN._with_server_flight(io) do flight
+                TLN._write_handshake_bytes!(flight, large)
+                @test 0 < length(flight.tcp.bytes) < TLN._TLS13_MAX_PLAINTEXT
+                TLN._tls_fail(TLN._TLS_ALERT_INTERNAL_ERROR, "failed during flight")
+            end
+            TLN._tls13_write_record!(server_tcp, server, TLN._TLS_RECORD_TYPE_ALERT,
+                UInt8[TLN._TLS_ALERT_LEVEL_FATAL, TLN._TLS_ALERT_INTERNAL_ERROR])
+            @test fetch(reader) == large
+            @test client.read_cipher.seq == 4
+            err = try
+                TLN._tls13_read_record!(client_tcp, client)
+            catch ex
+                ex
+            end
+            @test err isa TLN._TLSAlertError && err.from_peer && err.alert == TLN._TLS_ALERT_INTERNAL_ERROR
+
+            close(server_tcp)
+            flight = TLN._TLS13ServerFlight(server_tcp, UInt8[])
+            TLN._tls13_write_record!(flight, server, TLN._TLS_RECORD_TYPE_HANDSHAKE, small)
+            @test_throws NCN.NetClosingError TLN._flush_server_flight!(flight)
+            @test isempty(flight.bytes)
+            @test TLN._flush_server_flight!(flight) === nothing
+        finally
+            TLN._securezero_tls13_native_client_state!(client)
+            TLN._securezero_tls13_native_client_state!(server)
+            _tls_native_close_quiet!(server_tcp)
+            _tls_native_close_quiet!(client_tcp)
+            _tls_native_close_quiet!(listener)
+            IPN.shutdown!()
+        end
+    end
+
     @testset "dummy change cipher spec is sent once" begin
         IPN.shutdown!()
         listener = nothing

@@ -771,18 +771,20 @@ function _server_handshake_tls13_after_client_hello!(state::_TLS13ServerHandshak
     _tls_set_negotiated_record_version!(io, TLS1_3_VERSION)
     _prepare_server_negotiation!(state, io, config)
     _check_for_resumption!(state, config)
-    _send_server_hello!(state, io)
-    _tls13_send_dummy_change_cipher_spec!(io)
-    _establish_server_handshake_keys!(state)
-    _tls13_set_read_cipher!(io.state, state.cipher_spec, state.client_handshake_traffic_secret)
-    _tls13_set_write_cipher!(io.state, state.cipher_spec, state.server_handshake_traffic_secret)
-    _send_encrypted_extensions!(state, io)
-    if !state.using_psk
-        _tls_should_request_client_certificate(config) && _send_certificate_request!(state, io)
-        _send_server_certificate!(state, io)
-        _send_server_certificate_verify!(state, io)
+    _with_server_flight(io) do flight
+        _send_server_hello!(state, flight)
+        _tls13_send_dummy_change_cipher_spec!(flight)
+        _establish_server_handshake_keys!(state)
+        _tls13_set_read_cipher!(flight.state, state.cipher_spec, state.client_handshake_traffic_secret)
+        _tls13_set_write_cipher!(flight.state, state.cipher_spec, state.server_handshake_traffic_secret)
+        _send_encrypted_extensions!(state, flight)
+        if !state.using_psk
+            _tls_should_request_client_certificate(config) && _send_certificate_request!(state, flight)
+            _send_server_certificate!(state, flight)
+            _send_server_certificate_verify!(state, flight)
+        end
+        _send_server_finished!(state, flight)
     end
-    _send_server_finished!(state, io)
     _tls13_set_write_cipher!(io.state, state.cipher_spec, state.server_application_traffic_secret)
     _read_client_certificate!(state, io, config)
     _read_client_finished!(state, io)
