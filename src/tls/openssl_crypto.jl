@@ -552,35 +552,25 @@ function _tls13_x25519_generate_private_key()::Ptr{Cvoid}
 end
 
 function _tls13_x25519_public_key(pkey::Ptr{Cvoid})::Vector{UInt8}
-    out_len = Ref{Csize_t}(0)
+    # X25519 public values and shared secrets have a fixed 32-byte encoding.
+    out = Vector{UInt8}(undef, 32)
+    out_len = Ref{Csize_t}(length(out))
     ok = ccall(
         (:EVP_PKEY_get_raw_public_key, _LIBCRYPTO_PATH),
         Cint,
         (Ptr{Cvoid}, Ptr{UInt8}, Ref{Csize_t}),
         pkey,
-        Ptr{UInt8}(C_NULL),
+        out,
         out_len,
     )
     _openssl_require_ok(ok, "EVP_PKEY_get_raw_public_key")
-    out = Vector{UInt8}(undef, Int(out_len[]))
-    GC.@preserve out begin
-        ok = ccall(
-            (:EVP_PKEY_get_raw_public_key, _LIBCRYPTO_PATH),
-            Cint,
-            (Ptr{Cvoid}, Ptr{UInt8}, Ref{Csize_t}),
-            pkey,
-            pointer(out),
-            out_len,
-        )
-        _openssl_require_ok(ok, "EVP_PKEY_get_raw_public_key")
-    end
-    resize!(out, Int(out_len[]))
+    out_len[] == length(out) || throw(ArgumentError("tls: invalid X25519 public key length"))
     return out
 end
 
 function _tls13_x25519_peer_public_key(peer_public_key::AbstractVector{UInt8})::Ptr{Cvoid}
     length(peer_public_key) == 32 || throw(ArgumentError("tls13 x25519 public key must be 32 bytes"))
-    peer_bytes = Vector{UInt8}(peer_public_key)
+    peer_bytes = peer_public_key isa Vector{UInt8} ? peer_public_key : Vector{UInt8}(peer_public_key)
     peer_pkey = GC.@preserve peer_bytes ccall(
         (:EVP_PKEY_new_raw_public_key, _LIBCRYPTO_PATH),
         Ptr{Cvoid},
@@ -603,24 +593,22 @@ function _tls13_x25519_shared_secret(private_key::Ptr{Cvoid}, peer_public_key::A
         _openssl_require_ok(ok, "EVP_PKEY_derive_init")
         ok = ccall((:EVP_PKEY_derive_set_peer, _LIBCRYPTO_PATH), Cint, (Ptr{Cvoid}, Ptr{Cvoid}), ctx, peer_pkey)
         _openssl_require_ok(ok, "EVP_PKEY_derive_set_peer")
-        out_len = Ref{Csize_t}(0)
-        ok = ccall((:EVP_PKEY_derive, _LIBCRYPTO_PATH), Cint, (Ptr{Cvoid}, Ptr{UInt8}, Ref{Csize_t}), ctx, Ptr{UInt8}(C_NULL), out_len)
-        _openssl_require_ok(ok, "EVP_PKEY_derive")
-        out = Vector{UInt8}(undef, Int(out_len[]))
-        GC.@preserve out begin
-            ok = ccall((:EVP_PKEY_derive, _LIBCRYPTO_PATH), Cint, (Ptr{Cvoid}, Ptr{UInt8}, Ref{Csize_t}), ctx, pointer(out), out_len)
+        out = Vector{UInt8}(undef, 32)
+        out_len = Ref{Csize_t}(length(out))
+        try
+            ok = ccall((:EVP_PKEY_derive, _LIBCRYPTO_PATH), Cint, (Ptr{Cvoid}, Ptr{UInt8}, Ref{Csize_t}), ctx, out, out_len)
             _openssl_require_ok(ok, "EVP_PKEY_derive")
-        end
-        resize!(out, Int(out_len[]))
-        all_zero = UInt8(0)
-        @inbounds for byte in out
-            all_zero |= byte
-        end
-        if iszero(all_zero)
+            out_len[] == length(out) || throw(ArgumentError("tls: invalid X25519 shared secret length"))
+            all_zero = UInt8(0)
+            @inbounds for byte in out
+                all_zero |= byte
+            end
+            iszero(all_zero) && _tls_fail(_TLS_ALERT_ILLEGAL_PARAMETER, "tls: invalid X25519 shared secret")
+            return out
+        catch
             _securezero!(out)
-            _tls_fail(_TLS_ALERT_ILLEGAL_PARAMETER, "tls: invalid X25519 shared secret")
+            rethrow()
         end
-        return out
     finally
         _free_evp_pkey_ctx!(ctx)
         _free_evp_pkey!(peer_pkey)
