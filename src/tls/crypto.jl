@@ -234,34 +234,23 @@ struct _TLSHMACTemplate{CTX<:SHA.SHA_CTX}
 end
 
 function _new_hmac_template(hash_kind::_TLSHashKind, key::AbstractVector{UInt8})
-    key_bytes = key isa Vector{UInt8} ? copy(key) : Vector{UInt8}(key)
-    padded_key = UInt8[]
-    inner_pad = UInt8[]
-    outer_pad = UInt8[]
+    block_len = _hash_block_len(hash_kind)
+    pad = zeros(UInt8, block_len)
+    hashed_key = length(key) > block_len ? _hash_data(hash_kind, key) : nothing
     try
-        if length(key_bytes) > _hash_block_len(hash_kind)
-            hashed_key = _hash_data(hash_kind, key_bytes)
-            _securezero!(key_bytes)
-            key_bytes = hashed_key
-        end
-        padded_key = zeros(UInt8, _hash_block_len(hash_kind))
-        copyto!(padded_key, 1, key_bytes, 1, length(key_bytes))
-        inner_pad = copy(padded_key)
-        outer_pad = copy(padded_key)
-        @inbounds for i in eachindex(inner_pad, outer_pad)
-            inner_pad[i] ⊻= 0x36
-            outer_pad[i] ⊻= 0x5c
-        end
+        copyto!(pad, hashed_key === nothing ? key : hashed_key)
         inner_ctx = _new_hash_context(hash_kind)
         outer_ctx = _new_hash_context(hash_kind)
-        SHA.update!(inner_ctx, inner_pad)
-        SHA.update!(outer_ctx, outer_pad)
+        pad .⊻= 0x36
+        SHA.update!(inner_ctx, pad)
+        # SHA consumes the full block synchronously, so the same private
+        # buffer can hold the outer pad without touching the caller's key.
+        pad .⊻= (0x36 ⊻ 0x5c)
+        SHA.update!(outer_ctx, pad)
         return _TLSHMACTemplate(hash_kind, inner_ctx, outer_ctx)
     finally
-        _securezero!(outer_pad)
-        _securezero!(inner_pad)
-        _securezero!(padded_key)
-        _securezero!(key_bytes)
+        _securezero!(pad)
+        hashed_key === nothing || _securezero!(hashed_key)
     end
 end
 
@@ -291,8 +280,7 @@ end
     return SHA.digest!(_copy_hash_context(ctx))
 end
 
-function _hmac_template_digest(template::_TLSHMACTemplate, data_parts...)::Vector{UInt8}
-    inner_ctx = _copy_hash_context(template.inner)
+function _hmac_digest!(inner_ctx::CTX, outer_ctx::CTX, data_parts::Vararg{Any,N})::Vector{UInt8} where {CTX<:SHA.SHA_CTX,N}
     for part in data_parts
         if part isa UInt8
             SHA.update!(inner_ctx, (part,))
@@ -302,7 +290,6 @@ function _hmac_template_digest(template::_TLSHMACTemplate, data_parts...)::Vecto
     end
     inner_digest = SHA.digest!(inner_ctx)
     try
-        outer_ctx = _copy_hash_context(template.outer)
         SHA.update!(outer_ctx, inner_digest)
         return SHA.digest!(outer_ctx)
     finally
@@ -310,9 +297,14 @@ function _hmac_template_digest(template::_TLSHMACTemplate, data_parts...)::Vecto
     end
 end
 
+# Only callers that reuse the keyed state across blocks need copies.
+@inline function _hmac_template_digest(template::_TLSHMACTemplate, data_parts::Vararg{Any,N})::Vector{UInt8} where {N}
+    return _hmac_digest!(_copy_hash_context(template.inner), _copy_hash_context(template.outer), data_parts...)
+end
+
 @inline function _hmac_data(hash_kind::_TLSHashKind, key::AbstractVector{UInt8}, data::AbstractVector{UInt8})::Vector{UInt8}
     template = _new_hmac_template(hash_kind, key)
-    return _hmac_template_digest(template, data)
+    return _hmac_digest!(template.inner, template.outer, data)
 end
 
 function _TranscriptHash(hash_kind::_TLSHashKind; buffer_handshake::Bool = true)
@@ -500,23 +492,26 @@ function _hkdf_expand(hash_kind::_TLSHashKind, prk::AbstractVector{UInt8}, info:
     nblocks = cld(out_len, hash_size)
     nblocks <= 255 || throw(ArgumentError("requested HKDF output too large"))
     template = _new_hmac_template(hash_kind, prk)
-    out = UInt8[]
-    sizehint!(out, out_len)
+    # Traffic keys, IVs and handshake secrets need just the first block.
+    if nblocks == 1
+        block = _hmac_digest!(template.inner, template.outer, info, 0x01)
+        if out_len < hash_size
+            Base.securezero!(@view block[out_len + 1:end])
+            resize!(block, out_len)
+        end
+        return block
+    end
+    out = Vector{UInt8}(undef, out_len)
     prev = UInt8[]
     success = false
     try
         for counter in 1:nblocks
-            next_prev = _hmac_template_digest(template, prev, info, UInt8[counter])
+            next_prev = _hmac_template_digest(template, prev, info, UInt8(counter))
             _securezero!(prev)
             prev = next_prev
-            append!(out, prev)
+            offset = (counter - 1) * hash_size
+            copyto!(out, offset + 1, prev, 1, min(hash_size, out_len - offset))
         end
-        if length(out) > out_len
-            for i in (out_len + 1):length(out)
-                out[i] = 0x00
-            end
-        end
-        resize!(out, out_len)
         success = true
         return out
     finally
@@ -528,17 +523,19 @@ end
 function _tls13_expand_label(hash_kind::_TLSHashKind, secret::AbstractVector{UInt8}, label::AbstractString, context::AbstractVector{UInt8}, out_len::Int)::Vector{UInt8}
     out_len >= 0 || throw(ArgumentError("out_len must be >= 0"))
     out_len <= 0xffff || throw(ArgumentError("HKDF-Expand-Label output is too large"))
-    label_bytes = Vector{UInt8}(codeunits("tls13 " * label))
-    length(label_bytes) <= 0xff || throw(ArgumentError("HKDF-Expand-Label label is too long"))
+    prefix = codeunits("tls13 ")
+    label_bytes = codeunits(String(label))
+    label_len = length(prefix) + length(label_bytes)
+    label_len <= 0xff || throw(ArgumentError("HKDF-Expand-Label label is too long"))
     length(context) <= 0xff || throw(ArgumentError("HKDF-Expand-Label context is too long"))
-    info = UInt8[
-        UInt8((out_len >> 8) & 0xff),
-        UInt8(out_len & 0xff),
-        UInt8(length(label_bytes)),
-    ]
-    append!(info, label_bytes)
-    push!(info, UInt8(length(context)))
-    append!(info, context)
+    info = Vector{UInt8}(undef, 4 + label_len + length(context))
+    info[1] = UInt8(out_len >> 8)
+    info[2] = UInt8(out_len & 0xff)
+    info[3] = UInt8(label_len)
+    copyto!(info, 4, prefix, 1, length(prefix))
+    copyto!(info, 4 + length(prefix), label_bytes, 1, length(label_bytes))
+    info[4 + label_len] = UInt8(length(context))
+    copyto!(info, 5 + label_len, context, firstindex(context), length(context))
     return _hkdf_expand(hash_kind, secret, info, out_len)
 end
 
