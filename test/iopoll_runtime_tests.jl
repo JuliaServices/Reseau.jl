@@ -733,6 +733,84 @@ end
 end
 end
 
+@static if !Sys.iswindows()
+@testset "the poller can deliver readiness before registration returns" begin
+    IP.shutdown!()
+    state = IP.init!()
+    fd, peer = _el_socketpair_stream()
+    try
+        pd = IP.PollState()
+        reg = lock(state.lock) do
+            pending = IP._new_registration(fd, IP._next_token!(state), IP.PollMode.WRITE, pd)
+            IP._register_locked!(state, pending) do poller, socket, mode, token
+                errno = IP._backend_open_fd!(poller, socket, mode, token)
+                errno == 0 || return errno
+                # Hold registration open until the real poller delivers the
+                # first event. A locked lookup cannot finish until we return.
+                ready() = (@atomic :acquire pending.write_waiter.state) === IP._POLLWAKE_READY
+                @test Base.timedwait(ready, 30.0) == :ok
+                @test IP.current_registration(pd) === nothing
+                @test (pd.sysfd, pd.token) == (IP.INVALID_FD, 0)
+                return errno
+            end
+        end
+        @test IP.current_registration(pd) === reg
+        @test (pd.sysfd, pd.token) == (fd, reg.token)
+    finally
+        IP.shutdown!()
+        _el_close_fd(fd)
+        _el_close_fd(peer)
+    end
+end
+end
+
+@testset "a refused registration preserves the caller and existing registrations" begin
+    IP.shutdown!()
+    state = IP.init!()
+    pd = IP.PollState(IP.SysFD(5), UInt64(17))
+    # A null handle on Windows, an out-of-range descriptor on Unix.
+    bad = Sys.iswindows() ? IP.SysFD(0) : typemax(Cint)
+    fd, peer = _el_socketpair_stream()
+    try
+        @test_throws SystemError IP.register!(bad; pollstate = pd)
+        @test isempty(state.registrations)
+        @test isempty(state.registrations_by_token)
+        @test all(slot -> (@atomic slot.registration) === nothing, state.ready_cache)
+
+        live = IP.register!(fd; mode = IP.PollMode.READ)
+        if !isempty(state.ready_cache)
+            # Make the next attempt collide with the live socket.
+            @atomic state.next_token = live.token + UInt64(length(state.ready_cache) - 1)
+        end
+        err = try
+            IP.register!(bad; pollstate = pd)
+        catch e
+            e
+        end
+        @test err isa SystemError && err.errnum == Base.Libc.EBADF
+        @test IP.current_registration(pd) === nothing
+        @test (pd.sysfd, pd.token) == (IP.SysFD(5), UInt64(17))
+        @test only(values(state.registrations)) === live
+        @test only(values(state.registrations_by_token)) === live
+        @static if Sys.iswindows()
+            @test only(values(state.backend_state.by_fd)).token == live.token
+            @test all(r -> r.token == live.token, values(state.backend_state.by_ptr))
+        else
+            # The displaced socket must still receive events without the lock.
+            lock(state.lock) do
+                _el_write_byte(peer, 0x42)
+                ready() = (@atomic :acquire live.read_waiter.state) === IP._POLLWAKE_READY
+                @test Base.timedwait(ready, 30.0) == :ok
+            end
+            @test _el_read_byte(fd) == 0x42
+        end
+    finally
+        IP.shutdown!()
+        _el_close_fd(fd)
+        _el_close_fd(peer)
+    end
+end
+
 @testset "lazy poller and readiness cache" begin
     # A fresh process loading Reseau must not eagerly start the poller thread.
     project = dirname(Base.active_project())
