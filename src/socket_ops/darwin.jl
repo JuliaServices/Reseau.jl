@@ -303,6 +303,17 @@ end
 Read an integer socket option and return it in host byte order.
 """
 function get_sockopt_int(fd::Cint, level::Cint, optname::Cint)::Int32
+    value, errno = try_get_sockopt_int(fd, level, optname)
+    errno == Int32(0) || _throw_errno("getsockopt", errno)
+    return value
+end
+
+"""
+    try_get_sockopt_int(fd, level, optname) -> (value, errno)
+
+Like `get_sockopt_int`, but reports failure as a nonzero `errno`.
+"""
+function try_get_sockopt_int(fd::Cint, level::Cint, optname::Cint)::Tuple{Int32, Int32}
     value = Ref{Cint}(0)
     optlen = Ref{SockLen}(SockLen(sizeof(Cint)))
     while true
@@ -313,10 +324,10 @@ function get_sockopt_int(fd::Cint, level::Cint, optname::Cint)::Int32
             value::Ref{Cint},
             optlen::Ref{SockLen},
         )::Cint
-        ret == 0 && return Int32(value[])
+        ret == 0 && return Int32(value[]), Int32(0)
         errno = _errno_i32()
         errno == Int32(Base.Libc.EINTR) && continue
-        _throw_errno("getsockopt", errno)
+        return Int32(0), errno
     end
 end
 
@@ -326,6 +337,17 @@ end
 Write an integer socket option.
 """
 function set_sockopt_int(fd::Cint, level::Cint, optname::Cint, value::Integer)
+    errno = try_set_sockopt_int(fd, level, optname, value)
+    errno == Int32(0) || _throw_errno("setsockopt", errno)
+    return nothing
+end
+
+"""
+    try_set_sockopt_int(fd, level, optname, value) -> errno
+
+Like `set_sockopt_int`, but reports failure as a nonzero `errno`.
+"""
+function try_set_sockopt_int(fd::Cint, level::Cint, optname::Cint, value::Integer)::Int32
     raw = Ref{Cint}(Cint(value))
     while true
         ret = @ccall setsockopt(
@@ -335,10 +357,10 @@ function set_sockopt_int(fd::Cint, level::Cint, optname::Cint, value::Integer)
             raw::Ref{Cint},
             SockLen(sizeof(Cint))::SockLen,
         )::Cint
-        ret == 0 && return nothing
+        ret == 0 && return Int32(0)
         errno = _errno_i32()
         errno == Int32(Base.Libc.EINTR) && continue
-        _throw_errno("setsockopt", errno)
+        return errno
     end
 end
 

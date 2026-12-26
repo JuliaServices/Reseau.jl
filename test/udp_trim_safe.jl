@@ -30,6 +30,10 @@ function run_udp_trim_sample()::Nothing
         NU.sendto(receiver, payload, from)
         reply = NU.recv(sender)
         reply == payload || error("UDP reply mismatch")
+        # The path MTU and draining helpers have no caller in the package yet.
+        NU._set_dont_fragment!(sender)
+        NU._path_mtu(sender) >= 0 || error("negative path MTU")
+        NU._try_recvfrom!(receiver, buf)[1] == -1 || error("expected no queued datagram")
     finally
         _close_quiet!(sender)
         _close_quiet!(receiver)
