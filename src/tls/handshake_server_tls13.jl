@@ -214,7 +214,6 @@ mutable struct _TLS13ServerHandshakeState
     psk::Vector{UInt8}
     using_psk::Bool
     resumption_session::Union{Nothing, _TLS13ServerSession}
-    handshake_secret::Vector{UInt8}
     master_secret::Vector{UInt8}
     client_handshake_traffic_secret::Vector{UInt8}
     server_handshake_traffic_secret::Vector{UInt8}
@@ -255,7 +254,6 @@ function _TLS13ServerHandshakeState(config)::_TLS13ServerHandshakeState
         UInt8[],
         UInt8[],
         UInt8[],
-        UInt8[],
         false,
         false,
     )
@@ -272,7 +270,6 @@ function _securezero_tls13_server_handshake_state!(state::_TLS13ServerHandshakeS
     session = state.resumption_session
     session === nothing || _securezero_tls13_server_session!(session::_TLS13ServerSession)
     empty!(state.client_certificate_request_algorithms)
-    _securezero!(state.handshake_secret)
     _securezero!(state.master_secret)
     _securezero!(state.client_handshake_traffic_secret)
     _securezero!(state.server_handshake_traffic_secret)
@@ -574,14 +571,13 @@ function _establish_server_handshake_keys!(state::_TLS13ServerHandshakeState)::N
     handshake_secret = _tls13_handshake_secret(early_secret, state.shared_secret)
     master_secret = _tls13_master_secret(handshake_secret)
     try
-        _securezero!(state.handshake_secret)
         _securezero!(state.master_secret)
-        state.handshake_secret = copy(handshake_secret.secret)
         state.master_secret = copy(master_secret.secret)
         _securezero!(state.client_handshake_traffic_secret)
         _securezero!(state.server_handshake_traffic_secret)
-        state.client_handshake_traffic_secret = _tls13_client_handshake_traffic_secret(handshake_secret, state.transcript)
-        state.server_handshake_traffic_secret = _tls13_server_handshake_traffic_secret(handshake_secret, state.transcript)
+        hello_hash = _transcript_digest(state.transcript)
+        state.client_handshake_traffic_secret = _tls13_client_handshake_traffic_secret(handshake_secret, hello_hash)
+        state.server_handshake_traffic_secret = _tls13_server_handshake_traffic_secret(handshake_secret, hello_hash)
     finally
         _destroy_tls13_secret!(master_secret)
         _destroy_tls13_secret!(handshake_secret)
@@ -644,9 +640,10 @@ function _send_server_finished!(state::_TLS13ServerHandshakeState, io)::Nothing
     _securezero!(state.client_application_traffic_secret)
     _securezero!(state.server_application_traffic_secret)
     _securezero!(state.exporter_master_secret)
-    state.client_application_traffic_secret = _tls13_derive_secret(state.cipher_spec.hash_kind, state.master_secret, "c ap traffic", state.transcript)
-    state.server_application_traffic_secret = _tls13_derive_secret(state.cipher_spec.hash_kind, state.master_secret, "s ap traffic", state.transcript)
-    state.exporter_master_secret = _tls13_derive_secret(state.cipher_spec.hash_kind, state.master_secret, "exp master", state.transcript)
+    finished_hash = _transcript_digest(state.transcript)
+    state.client_application_traffic_secret = _tls13_derive_secret(state.cipher_spec.hash_kind, state.master_secret, "c ap traffic", finished_hash)
+    state.server_application_traffic_secret = _tls13_derive_secret(state.cipher_spec.hash_kind, state.master_secret, "s ap traffic", finished_hash)
+    state.exporter_master_secret = _tls13_derive_secret(state.cipher_spec.hash_kind, state.master_secret, "exp master", finished_hash)
     return nothing
 end
 
@@ -774,6 +771,9 @@ function _server_handshake_tls13_after_client_hello!(state::_TLS13ServerHandshak
     _tls_set_negotiated_record_version!(io, TLS1_3_VERSION)
     _prepare_server_negotiation!(state, io, config)
     _check_for_resumption!(state, config)
+    # Only the PSK binder needs the raw HelloRetryRequest prefix. Continue
+    # hashing through client Finished without retaining the certificate chain.
+    _discard_transcript_buffer!(state.transcript)
     _with_server_flight(io) do flight
         _send_server_hello!(state, flight)
         _tls13_send_dummy_change_cipher_spec!(flight)

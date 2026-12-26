@@ -540,7 +540,7 @@ function _tls13_expand_label(hash_kind::_TLSHashKind, secret::AbstractVector{UIn
 end
 
 function _tls13_derive_secret(hash_kind::_TLSHashKind, secret::AbstractVector{UInt8}, label::AbstractString, transcript)::Vector{UInt8}
-    context = _transcript_hash_input(hash_kind, transcript)
+    context = transcript isa Vector{UInt8} ? transcript : _transcript_hash_input(hash_kind, transcript)
     return _tls13_expand_label(hash_kind, secret, label, context, _hash_len(hash_kind))
 end
 

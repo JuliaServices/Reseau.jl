@@ -136,6 +136,23 @@ const _TLS13_EMPTY_PSK_EARLY_SECRET_SHA256 =
         @test TLC._transcript_buffered_bytes(transcript384) === nothing
     end
 
+    @testset "TLS 1.3 traffic secrets share only an unchanged transcript" begin
+        for kind in (TLC._HASH_SHA256, TLC._HASH_SHA384)
+            transcript = TLC._new_tls13_handshake_transcript(kind)
+            key = fill(0x23, TLC._hash_len(kind))
+            TLC._transcript_update!(transcript, UInt8[1, 2])
+            snapshot = TLC._transcript_digest(transcript)
+            TLC._discard_transcript_buffer!(transcript)
+            for label in ("c hs traffic", "s hs traffic", "c ap traffic", "s ap traffic", "exp master")
+                @test TLC._tls13_derive_secret(kind, key, label, snapshot) ==
+                      TLC._tls13_derive_secret(kind, key, label, transcript)
+            end
+            TLC._transcript_update!(transcript, UInt8[3])
+            @test snapshot != TLC._transcript_digest(transcript)
+            @test TLC._transcript_buffered_bytes(transcript) === nothing
+        end
+    end
+
     @testset "TLS 1.2 SHA-256 PRF and key schedule" begin
         v = _TLS12_SHA256_VECTORS
         @test TLC._tls12_prf(TLC._HASH_SHA256, v.prf_secret, "resau prf", v.prf_seed, 64) == v.prf_out
