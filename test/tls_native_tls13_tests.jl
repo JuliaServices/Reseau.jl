@@ -1455,7 +1455,7 @@ end
         end
     end
 
-    @testset "server aborts resumption when a valid ticket has an invalid binder" begin
+    @testset "server retains an early secret only for an accepted ticket" begin
         config = _tls13_native_server_config()
         state = TLN._TLS13ServerHandshakeState(config)
         keys = TLN._tls_active_session_ticket_keys(config)
@@ -1498,6 +1498,35 @@ end
                 @test occursin("invalid PSK binder", err.message)
             end
             @test !state.using_psk
+            @test state.early_secret === nothing
+
+            early = TLN._tls13_early_secret(TLN._HASH_SHA256, session.secret)
+            key = TLN._tls13_resumption_binder_key(early)
+            try
+                transcript = TLN._new_tls13_binder_transcript(TLN._HASH_SHA256)
+                TLN._transcript_update!(transcript, TLN._marshal_client_hello_without_binders(hello))
+                hello.psk_binders[1] = TLN._tls13_finished_verify_data(TLN._HASH_SHA256, key, transcript)
+                # Even with a correct binder, a ticket without certificates
+                # cannot satisfy a new requirement for client authentication.
+                strict = TLN.Config(config; client_auth = TLN.ClientAuthMode.RequireAnyClientCert)
+                TLN._check_for_resumption!(state, strict)
+                @test !state.using_psk
+                @test state.early_secret === nothing
+
+                TLN._check_for_resumption!(state, config)
+                @test state.using_psk
+                accepted = state.early_secret.secret
+                @test accepted == early.secret
+                state.shared_secret = fill(0x34, 32)
+                TLN._establish_server_handshake_keys!(state)
+                @test all(iszero, accepted)
+                @test state.early_secret === nothing
+                @test isempty(state.shared_secret)
+            finally
+                TLN._securezero!(key)
+                TLN._destroy_tls13_secret!(early)
+                TLN._securezero_tls13_server_session!(session)
+            end
         finally
             TLN._securezero_tls13_server_handshake_state!(state)
             TLN._securezero_tls_session_ticket_keys!(keys)

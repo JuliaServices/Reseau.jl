@@ -111,7 +111,7 @@ end
 """
     _TLS13OpenSSLKeyShareProvider
 
-ECDHE helper owned by the TLS 1.3 client handshake.
+ECDHE helper for one side of a TLS 1.3 handshake.
 
 The handshake state machine stays Julia-owned, but actual key generation and
 shared-secret derivation still come from the OpenSSL primitive backend.

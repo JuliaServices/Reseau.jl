@@ -198,7 +198,6 @@ mutable struct _TLS13ServerHandshakeState
     cipher_suite::UInt16
     cipher_spec::_TLS13CipherSpec
     transcript::_TLS13TranscriptState
-    key_share_provider::_TLS13OpenSSLKeyShareProvider
     private_key::Ptr{Cvoid}
     client_leaf_public_key::_TLSPublicKeyState
     certificate_chain::Vector{Vector{UInt8}}
@@ -208,17 +207,13 @@ mutable struct _TLS13ServerHandshakeState
     selected_alpn::String
     selected_group::UInt16
     selected_psk_identity::UInt16
-    has_selected_psk_identity::Bool
-    shared_secret::Vector{UInt8}
-    psk::Vector{UInt8}
     using_psk::Bool
-    resumption_session::Union{Nothing, _TLS13ServerSession}
+    early_secret::Union{Nothing, _TLS13EarlySecret}
+    shared_secret::Vector{UInt8}
     master_secret::Vector{UInt8}
     client_handshake_traffic_secret::Vector{UInt8}
     server_handshake_traffic_secret::Vector{UInt8}
     client_application_traffic_secret::Vector{UInt8}
-    server_application_traffic_secret::Vector{UInt8}
-    exporter_master_secret::Vector{UInt8}
     did_hello_retry_request::Bool
     complete::Bool
 end
@@ -231,7 +226,6 @@ function _TLS13ServerHandshakeState(config)::_TLS13ServerHandshakeState
         UInt16(0),
         _TLS13_AES_128_GCM_SHA256,
         _new_tls13_handshake_transcript(_HASH_SHA256),
-        _TLS13OpenSSLKeyShareProvider(),
         (identity::_TLSLocalIdentity).private_key,
         nothing,
         identity.certificate_chain,
@@ -242,11 +236,7 @@ function _TLS13ServerHandshakeState(config)::_TLS13ServerHandshakeState
         UInt16(0),
         UInt16(0),
         false,
-        UInt8[],
-        UInt8[],
-        false,
         nothing,
-        UInt8[],
         UInt8[],
         UInt8[],
         UInt8[],
@@ -258,23 +248,20 @@ function _TLS13ServerHandshakeState(config)::_TLS13ServerHandshakeState
 end
 
 function _securezero_tls13_server_handshake_state!(state::_TLS13ServerHandshakeState)::Nothing
-    _securezero_tls13_key_share_provider!(state.key_share_provider)
     state.private_key == C_NULL || _free_evp_pkey!(state.private_key)
     state.private_key = C_NULL
     state.client_leaf_public_key = nothing
     original = state.client_hello.original
     original === nothing || _securezero!(original)
     _securezero!(state.shared_secret)
-    _securezero!(state.psk)
-    session = state.resumption_session
-    session === nothing || _securezero_tls13_server_session!(session::_TLS13ServerSession)
+    early_secret = state.early_secret
+    early_secret === nothing || _destroy_tls13_secret!(early_secret)
+    state.early_secret = nothing
     empty!(state.client_certificate_request_algorithms)
     _securezero!(state.master_secret)
     _securezero!(state.client_handshake_traffic_secret)
     _securezero!(state.server_handshake_traffic_secret)
     _securezero!(state.client_application_traffic_secret)
-    _securezero!(state.server_application_traffic_secret)
-    _securezero!(state.exporter_master_secret)
     return nothing
 end
 
@@ -332,10 +319,15 @@ end
 function _tls13_server_key_share!(state::_TLS13ServerHandshakeState, group::UInt16)::_TLSKeyShare
     client_share = _tls13_find_client_key_share(state.client_hello, group)
     client_share === nothing && _tls_fail(_TLS_ALERT_ILLEGAL_PARAMETER, "tls: missing client key share for selected group")
-    server_share = _tls13_generate_key_share!(state.key_share_provider, group)
-    _securezero!(state.shared_secret)
-    state.shared_secret = _tls13_resolve_server_shared_secret(state.key_share_provider, client_share)
-    return server_share
+    provider = _TLS13OpenSSLKeyShareProvider()
+    try
+        server_share = _tls13_generate_key_share!(provider, group)
+        _securezero!(state.shared_secret)
+        state.shared_secret = _tls13_resolve_server_shared_secret(provider, client_share)
+        return server_share
+    finally
+        _securezero_tls13_key_share_provider!(provider)
+    end
 end
 
 # RFC 8446 §4.1.2: after a HelloRetryRequest the client may drop early_data,
@@ -458,13 +450,10 @@ end
 
 function _check_for_resumption!(state::_TLS13ServerHandshakeState, config)::Nothing
     state.using_psk = false
-    state.has_selected_psk_identity = false
     state.selected_psk_identity = UInt16(0)
-    session = state.resumption_session
-    session === nothing || _securezero_tls13_server_session!(session::_TLS13ServerSession)
-    state.resumption_session = nothing
-    _securezero!(state.psk)
-    empty!(state.psk)
+    previous = state.early_secret
+    previous === nothing || _destroy_tls13_secret!(previous)
+    state.early_secret = nothing
     config.session_tickets_disabled && return nothing
     in(_TLS_PSK_MODE_DHE, state.client_hello.psk_modes) || return nothing
     length(state.client_hello.psk_identities) == length(state.client_hello.psk_binders) ||
@@ -477,13 +466,15 @@ function _check_for_resumption!(state::_TLS13ServerHandshakeState, config)::Noth
             identity = state.client_hello.psk_identities[i]
             plaintext = _tls_decrypt_server_session_ticket(keys, identity.label)
             plaintext === nothing && continue
-            session = _deserialize_tls13_server_session(plaintext, identity.label)
-            _securezero!(plaintext)
+            session = try
+                _deserialize_tls13_server_session(plaintext, identity.label)
+            finally
+                _securezero!(plaintext)
+            end
             session === nothing && continue
-            early_secret = _TLS13EarlySecret(state.cipher_spec.hash_kind, UInt8[])
+            early_secret = nothing
             binder_key = UInt8[]
             binder = UInt8[]
-            selected = false
             try
                 session.version == TLS1_3_VERSION || continue
                 now_s = UInt64(floor(time()))
@@ -515,19 +506,19 @@ function _check_for_resumption!(state::_TLS13ServerHandshakeState, config)::Noth
                         verification_time_s = config._verification_time_s,
                     )
                 end || continue
-                state.psk = copy(session.secret)
-                state.using_psk = true
-                state.resumption_session = session
-                state.selected_psk_identity = UInt16(i - 1)
-                state.has_selected_psk_identity = true
+                # The binder and the handshake use the same Early Secret.
+                # Transfer it only after both binder and client-auth checks.
                 state.peer_certificates = [copy(cert) for cert in session.client_certificates]
-                selected = true
+                state.selected_psk_identity = UInt16(i - 1)
+                state.using_psk = true
+                state.early_secret = early_secret
+                early_secret = nothing
                 return nothing
             finally
                 _securezero!(binder)
                 _securezero!(binder_key)
-                _destroy_tls13_secret!(early_secret)
-                selected || _securezero_tls13_server_session!(session)
+                early_secret === nothing || _destroy_tls13_secret!(early_secret)
+                _securezero_tls13_server_session!(session)
             end
         end
     finally
@@ -548,7 +539,7 @@ function _send_server_hello!(state::_TLS13ServerHandshakeState, io)::Nothing
     server_hello.compression_method = _TLS_COMPRESSION_NONE
     server_hello.supported_version = TLS1_3_VERSION
     server_hello.server_share = server_share
-    if state.has_selected_psk_identity
+    if state.using_psk
         server_hello.selected_identity_present = true
         server_hello.selected_identity = state.selected_psk_identity
     end
@@ -560,21 +551,26 @@ end
 
 function _establish_server_handshake_keys!(state::_TLS13ServerHandshakeState)::Nothing
     isempty(state.shared_secret) && throw(ArgumentError("tls13 native server requires a shared secret"))
-    early_secret = state.using_psk ? _tls13_early_secret(state.cipher_spec.hash_kind, state.psk) : _tls13_early_secret(state.cipher_spec.hash_kind, nothing)
-    handshake_secret = _tls13_handshake_secret(early_secret, state.shared_secret)
-    master_secret = _tls13_master_secret(handshake_secret)
+    early_secret = state.using_psk ? state.early_secret::_TLS13EarlySecret :
+        _tls13_early_secret(state.cipher_spec.hash_kind, nothing)
+    handshake_secret = try
+        _tls13_handshake_secret(early_secret, state.shared_secret)
+    finally
+        _destroy_tls13_secret!(early_secret)
+        state.early_secret = nothing
+        _securezero!(state.shared_secret)
+        empty!(state.shared_secret)
+    end
     try
         _securezero!(state.master_secret)
-        state.master_secret = copy(master_secret.secret)
+        state.master_secret = _tls13_master_secret(handshake_secret).secret
         _securezero!(state.client_handshake_traffic_secret)
         _securezero!(state.server_handshake_traffic_secret)
         hello_hash = _transcript_digest(state.transcript)
         state.client_handshake_traffic_secret = _tls13_client_handshake_traffic_secret(handshake_secret, hello_hash)
         state.server_handshake_traffic_secret = _tls13_server_handshake_traffic_secret(handshake_secret, hello_hash)
     finally
-        _destroy_tls13_secret!(master_secret)
         _destroy_tls13_secret!(handshake_secret)
-        _destroy_tls13_secret!(early_secret)
     end
     return nothing
 end
@@ -630,13 +626,19 @@ function _send_server_finished!(state::_TLS13ServerHandshakeState, io)::Nothing
     raw = _marshal_finished(msg)
     _transcript_update!(state.transcript, raw)
     _write_handshake_bytes!(io, raw)
+    return nothing
+end
+
+function _establish_server_application_keys!(state::_TLS13ServerHandshakeState, io)::Nothing
     _securezero!(state.client_application_traffic_secret)
-    _securezero!(state.server_application_traffic_secret)
-    _securezero!(state.exporter_master_secret)
     finished_hash = _transcript_digest(state.transcript)
     state.client_application_traffic_secret = _tls13_derive_secret(state.cipher_spec.hash_kind, state.master_secret, "c ap traffic", finished_hash)
-    state.server_application_traffic_secret = _tls13_derive_secret(state.cipher_spec.hash_kind, state.master_secret, "s ap traffic", finished_hash)
-    state.exporter_master_secret = _tls13_derive_secret(state.cipher_spec.hash_kind, state.master_secret, "exp master", finished_hash)
+    server_secret = _tls13_derive_secret(state.cipher_spec.hash_kind, state.master_secret, "s ap traffic", finished_hash)
+    try
+        _tls13_set_write_cipher!(io.state, state.cipher_spec, server_secret)
+    finally
+        _securezero!(server_secret)
+    end
     return nothing
 end
 
@@ -781,7 +783,7 @@ function _server_handshake_tls13_after_client_hello!(state::_TLS13ServerHandshak
         end
         _send_server_finished!(state, flight)
     end
-    _tls13_set_write_cipher!(io.state, state.cipher_spec, state.server_application_traffic_secret)
+    _establish_server_application_keys!(state, io)
     _read_client_certificate!(state, io, config)
     _read_client_finished!(state, io)
     _tls13_set_read_cipher!(io.state, state.cipher_spec, state.client_application_traffic_secret)
