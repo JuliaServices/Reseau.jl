@@ -807,6 +807,8 @@ function _tls13_load_x509_pem(cert_pem::AbstractVector{UInt8})::Ptr{Cvoid}
     bio = Ptr{Cvoid}(C_NULL)
     try
         return GC.@preserve cert_bytes begin
+            # Drop errors earlier code left on this thread, so a failure reports its own reason.
+            ccall((:ERR_clear_error, _LIBCRYPTO_PATH), Cvoid, ())
             bio = ccall(
                 (:BIO_new_mem_buf, _LIBCRYPTO_PATH),
                 Ptr{Cvoid},
@@ -821,7 +823,7 @@ function _tls13_load_x509_pem(cert_pem::AbstractVector{UInt8})::Ptr{Cvoid}
                 (Ptr{Cvoid}, Ptr{Ptr{Cvoid}}, Ptr{Cvoid}, Ptr{Cvoid}),
                 bio,
                 C_NULL,
-                C_NULL,
+                _no_passphrase_callback(),
                 C_NULL,
             )
             return _openssl_require_nonnull(x509, "PEM_read_bio_X509")

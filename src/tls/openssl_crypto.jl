@@ -17,11 +17,15 @@ const _TLS_GROUP_SECP384R1 = UInt16(0x0018)
 const _TLS_GROUP_SECP521R1 = UInt16(0x0019)
 const _TLS_GROUP_X25519 = UInt16(0x001d)
 
-const _X25519_PKEY_ID = Ref{Cint}(0)
-const _ED25519_PKEY_ID = Ref{Cint}(0)
-const _P256_GROUP_NID = Ref{Cint}(0)
-const _P384_GROUP_NID = Ref{Cint}(0)
-const _P521_GROUP_NID = Ref{Cint}(0)
+# OpenSSL's numeric identifiers (NIDs) for the key types and curves TLS uses.
+# They are fixed values that `<openssl/obj_mac.h>` defines under the macro named
+# beside each one. `EVP_PKEY_X25519` and `EVP_PKEY_ED25519` are defined as the
+# first two.
+const _X25519_PKEY_ID = Cint(1034)  # NID_X25519
+const _ED25519_PKEY_ID = Cint(1087) # NID_ED25519
+const _P256_GROUP_NID = Cint(415)   # NID_X9_62_prime256v1
+const _P384_GROUP_NID = Cint(715)   # NID_secp384r1
+const _P521_GROUP_NID = Cint(716)   # NID_secp521r1
 
 struct _TLSKeyShareSecret
     group::UInt16
@@ -29,50 +33,14 @@ struct _TLSKeyShareSecret
     secret::Vector{UInt8}
 end
 
-function _init_x25519_pkey_id!()::Cint
-    nid = _X25519_PKEY_ID[]
-    nid > 0 && return nid
-    nid = ccall((:OBJ_sn2nid, _LIBCRYPTO_PATH), Cint, (Cstring,), "X25519")
-    nid > 0 || throw(ArgumentError("failed to initialize OpenSSL X25519 provider"))
-    _X25519_PKEY_ID[] = nid
-    return nid
-end
+_no_passphrase(buf::Ptr{Cchar}, size::Cint, rwflag::Cint, u::Ptr{Cvoid})::Cint = Cint(-1)
+_no_passphrase_callback() = @cfunction(_no_passphrase, Cint, (Ptr{Cchar}, Cint, Cint, Ptr{Cvoid}))
 
-function _init_ed25519_pkey_id!()::Cint
-    nid = _ED25519_PKEY_ID[]
-    nid > 0 && return nid
-    nid = ccall((:OBJ_sn2nid, _LIBCRYPTO_PATH), Cint, (Cstring,), "ED25519")
-    nid > 0 || throw(ArgumentError("failed to initialize OpenSSL Ed25519 provider"))
-    _ED25519_PKEY_ID[] = nid
-    return nid
-end
+_pem_passphrase(::Nothing) = (_no_passphrase_callback(), Cstring(C_NULL))
+_pem_passphrase(passphrase::AbstractString) = (C_NULL, String(passphrase))
 
-function _init_p256_group_nid!()::Cint
-    nid = _P256_GROUP_NID[]
-    nid > 0 && return nid
-    nid = ccall((:OBJ_sn2nid, _LIBCRYPTO_PATH), Cint, (Cstring,), "prime256v1")
-    nid > 0 || throw(ArgumentError("failed to initialize OpenSSL P-256 provider"))
-    _P256_GROUP_NID[] = nid
-    return nid
-end
-
-function _init_p384_group_nid!()::Cint
-    nid = _P384_GROUP_NID[]
-    nid > 0 && return nid
-    nid = ccall((:OBJ_sn2nid, _LIBCRYPTO_PATH), Cint, (Cstring,), "secp384r1")
-    nid > 0 || throw(ArgumentError("failed to initialize OpenSSL P-384 provider"))
-    _P384_GROUP_NID[] = nid
-    return nid
-end
-
-function _init_p521_group_nid!()::Cint
-    nid = _P521_GROUP_NID[]
-    nid > 0 && return nid
-    nid = ccall((:OBJ_sn2nid, _LIBCRYPTO_PATH), Cint, (Cstring,), "secp521r1")
-    nid > 0 || throw(ArgumentError("failed to initialize OpenSSL P-521 provider"))
-    _P521_GROUP_NID[] = nid
-    return nid
-end
+_pem_is_encrypted(pem::AbstractVector{UInt8})::Bool =
+    findfirst(b"BEGIN ENCRYPTED PRIVATE KEY", pem) !== nothing || findfirst(b"Proc-Type: 4,ENCRYPTED", pem) !== nothing
 
 @inline function _openssl_require_nonnull(ptr::Ptr{Cvoid}, op::AbstractString)::Ptr{Cvoid}
     ptr == C_NULL && throw(_make_tls_error(String(op), Int32(0)))
@@ -275,9 +243,9 @@ end
 end
 
 @inline function _tls_ec_curve_group_nid(curve_id::UInt16)::Cint
-    curve_id == _TLS_GROUP_SECP256R1 && return _init_p256_group_nid!()
-    curve_id == _TLS_GROUP_SECP384R1 && return _init_p384_group_nid!()
-    curve_id == _TLS_GROUP_SECP521R1 && return _init_p521_group_nid!()
+    curve_id == _TLS_GROUP_SECP256R1 && return _P256_GROUP_NID
+    curve_id == _TLS_GROUP_SECP384R1 && return _P384_GROUP_NID
+    curve_id == _TLS_GROUP_SECP521R1 && return _P521_GROUP_NID
     throw(ArgumentError("unsupported TLS EC curve: $(string(curve_id, base = 16))"))
 end
 
@@ -402,7 +370,7 @@ function _tls_public_key_to_evp_pkey(key::_TLSEd25519PublicKey)::Ptr{Cvoid}
         (:EVP_PKEY_new_raw_public_key, _LIBCRYPTO_PATH),
         Ptr{Cvoid},
         (Cint, Ptr{Cvoid}, Ptr{UInt8}, Csize_t),
-        _init_ed25519_pkey_id!(),
+        _ED25519_PKEY_ID,
         C_NULL,
         pointer(key_bytes),
         Csize_t(length(key_bytes)),
@@ -449,11 +417,13 @@ function _tls13_rsa_pss_params(md_name::String)::_TLS13RSAPSSParams
     return _TLS13RSAPSSParams(pad_mode, mgf1_digest, saltlen, params)
 end
 
-function _tls13_load_private_key_pem(key_pem::AbstractVector{UInt8})::Ptr{Cvoid}
+function _tls13_load_private_key_pem(key_pem::AbstractVector{UInt8}, passphrase::Union{Nothing,AbstractString}=nothing)::Ptr{Cvoid}
     key_bytes = Vector{UInt8}(key_pem)
     bio = Ptr{Cvoid}(C_NULL)
     try
         return GC.@preserve key_bytes begin
+            # Drop errors earlier code left on this thread, so a failure reports its own reason.
+            ccall((:ERR_clear_error, _LIBCRYPTO_PATH), Cvoid, ())
             bio = ccall(
                 (:BIO_new_mem_buf, _LIBCRYPTO_PATH),
                 Ptr{Cvoid},
@@ -462,15 +432,21 @@ function _tls13_load_private_key_pem(key_pem::AbstractVector{UInt8})::Ptr{Cvoid}
                 Cint(length(key_bytes)),
             )
             _openssl_require_nonnull(bio, "BIO_new_mem_buf")
+
+            callback, arg = _pem_passphrase(passphrase)
             pkey = ccall(
                 (:PEM_read_bio_PrivateKey, _LIBCRYPTO_PATH),
                 Ptr{Cvoid},
-                (Ptr{Cvoid}, Ptr{Ptr{Cvoid}}, Ptr{Cvoid}, Ptr{Cvoid}),
+                (Ptr{Cvoid}, Ptr{Ptr{Cvoid}}, Ptr{Cvoid}, Cstring),
                 bio,
                 C_NULL,
-                C_NULL,
-                C_NULL,
+                callback,
+                arg,
             )
+            if pkey == C_NULL && passphrase === nothing && _pem_is_encrypted(key_bytes)
+                ccall((:ERR_clear_error, _LIBCRYPTO_PATH), Cvoid, ())
+                throw(TLSError("PEM_read_bio_PrivateKey", Int32(0), "the private key is encrypted and `key_passphrase` is not set", nothing))
+            end
             return _openssl_require_nonnull(pkey, "PEM_read_bio_PrivateKey")
         end
     finally
@@ -508,7 +484,7 @@ function _tls13_x25519_private_key_from_bytes(private_key::AbstractVector{UInt8}
             (:EVP_PKEY_new_raw_private_key, _LIBCRYPTO_PATH),
             Ptr{Cvoid},
             (Cint, Ptr{Cvoid}, Ptr{UInt8}, Csize_t),
-            _init_x25519_pkey_id!(),
+            _X25519_PKEY_ID,
             C_NULL,
             pointer(private_bytes),
             Csize_t(length(private_bytes)),
@@ -520,7 +496,7 @@ function _tls13_x25519_private_key_from_bytes(private_key::AbstractVector{UInt8}
 end
 
 function _tls13_x25519_generate_private_key()::Ptr{Cvoid}
-    ctx = ccall((:EVP_PKEY_CTX_new_id, _LIBCRYPTO_PATH), Ptr{Cvoid}, (Cint, Ptr{Cvoid}), _init_x25519_pkey_id!(), C_NULL)
+    ctx = ccall((:EVP_PKEY_CTX_new_id, _LIBCRYPTO_PATH), Ptr{Cvoid}, (Cint, Ptr{Cvoid}), _X25519_PKEY_ID, C_NULL)
     _openssl_require_nonnull(ctx, "EVP_PKEY_CTX_new_id(X25519)")
     try
         ok = ccall((:EVP_PKEY_keygen_init, _LIBCRYPTO_PATH), Cint, (Ptr{Cvoid},), ctx)
@@ -568,7 +544,7 @@ function _tls13_x25519_peer_public_key(peer_public_key::AbstractVector{UInt8})::
         (:EVP_PKEY_new_raw_public_key, _LIBCRYPTO_PATH),
         Ptr{Cvoid},
         (Cint, Ptr{Cvoid}, Ptr{UInt8}, Csize_t),
-        _init_x25519_pkey_id!(),
+        _X25519_PKEY_ID,
         C_NULL,
         pointer(peer_bytes),
         Csize_t(length(peer_bytes)),

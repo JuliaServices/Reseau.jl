@@ -279,9 +279,9 @@ function _tls13_signature_schemes_for_pkey(pkey::Ptr{Cvoid})::Vector{UInt16}
         ]
     elseif pkey_type == "EC"
         curve_nid = _tls13_ec_group_curve_nid(pkey)
-        curve_nid == _init_p256_group_nid!() && return UInt16[_TLS_SIGNATURE_ECDSA_SECP256R1_SHA256]
-        curve_nid == _init_p384_group_nid!() && return UInt16[_TLS_SIGNATURE_ECDSA_SECP384R1_SHA384]
-        curve_nid == _init_p521_group_nid!() && return UInt16[_TLS_SIGNATURE_ECDSA_SECP521R1_SHA512]
+        curve_nid == _P256_GROUP_NID && return UInt16[_TLS_SIGNATURE_ECDSA_SECP256R1_SHA256]
+        curve_nid == _P384_GROUP_NID && return UInt16[_TLS_SIGNATURE_ECDSA_SECP384R1_SHA384]
+        curve_nid == _P521_GROUP_NID && return UInt16[_TLS_SIGNATURE_ECDSA_SECP521R1_SHA512]
         throw(ArgumentError("tls: unsupported EC certificate curve $(curve_nid) for TLS 1.3 signature selection"))
     elseif pkey_type == "ED25519"
         return UInt16[_TLS_SIGNATURE_ED25519]

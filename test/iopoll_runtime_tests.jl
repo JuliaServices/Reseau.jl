@@ -313,6 +313,7 @@ end
                 registration = NP.Registration(fd0, token, NP.PollMode.READWRITE, NP.PollWaiter(), NP.PollWaiter(), false)
                 state.registrations[fd0] = registration
                 state.registrations_by_token[token] = registration
+                @atomic :release registration.pollstate.registration = registration
                 @atomic :release state.poll_until_ns = _EL_FAR_FUTURE_NS
                 deadline_ns = _EL_FAR_FUTURE_NS - Int64(20_000_000)
                 @atomic :release registration.pollstate.rd_ns = deadline_ns
@@ -472,7 +473,7 @@ end
                 @atomic :release pd.wseq = UInt64(5)
                 NP.schedule_deadlines!(pd, _EL_FAR_FUTURE_NS, _EL_FAR_FUTURE_NS, UInt64(3), UInt64(5))
                 state = NP.POLLER[]
-                entry = lock(state.lock) do
+                entry = lock(state.time_lock) do
                     state.time_heap[pd.read_timer_index]
                 end
                 # Tokens can repeat after poller restart, so object identity
@@ -491,7 +492,7 @@ end
                     @test NP.current_registration(pd) === registration
                     @test (@atomic pd.rd_ns) == (@atomic pd.wd_ns) == _EL_FAR_FUTURE_NS
                     @test (@atomic stale_pd.rd_ns) == (@atomic stale_pd.wd_ns) == _EL_FAR_FUTURE_NS
-                    lock(state.lock) do
+                    lock(state.time_lock) do
                         @test pd.read_timer_index == pd.write_timer_index != 0
                         @test state.time_heap[pd.read_timer_index] === entry
                         @test count(e -> e.pollstate === pd, state.time_heap) == 1
@@ -618,11 +619,11 @@ end
                 @atomic :release timer.deadline_ns = now + offset
                 seq = @atomic timer.seq += UInt64(1)
                 entry = NP._timer_entry(now + offset, timer, seq)
-                lock(state.lock)
+                lock(state.time_lock)
                 try
                     NP._time_push_locked!(state, entry)
                 finally
-                    unlock(state.lock)
+                    unlock(state.time_lock)
                 end
             end
             NP._drain_expired_time_entries!(state, now)
@@ -640,7 +641,7 @@ end
                 @atomic :release timer.waiter.state = nothing
                 @atomic :release timer.deadline_ns = now - Int64(1)
                 seq = @atomic timer.seq += UInt64(1)
-                lock(state.lock) do
+                lock(state.time_lock) do
                     NP._time_push_locked!(state, NP._timer_entry(now - Int64(1), timer, seq))
                 end
             end
@@ -730,4 +731,125 @@ end
         end
     end
 end
+end
+
+@static if !Sys.iswindows()
+@testset "the poller can deliver readiness before registration returns" begin
+    IP.shutdown!()
+    state = IP.init!()
+    fd, peer = _el_socketpair_stream()
+    try
+        pd = IP.PollState()
+        reg = lock(state.lock) do
+            pending = IP._new_registration(fd, IP._next_token!(state), IP.PollMode.WRITE, pd)
+            IP._register_locked!(state, pending) do poller, socket, mode, token
+                errno = IP._backend_open_fd!(poller, socket, mode, token)
+                errno == 0 || return errno
+                # Hold registration open until the real poller delivers the
+                # first event. A locked lookup cannot finish until we return.
+                ready() = (@atomic :acquire pending.write_waiter.state) === IP._POLLWAKE_READY
+                @test Base.timedwait(ready, 30.0) == :ok
+                @test IP.current_registration(pd) === nothing
+                @test (pd.sysfd, pd.token) == (IP.INVALID_FD, 0)
+                return errno
+            end
+        end
+        @test IP.current_registration(pd) === reg
+        @test (pd.sysfd, pd.token) == (fd, reg.token)
+    finally
+        IP.shutdown!()
+        _el_close_fd(fd)
+        _el_close_fd(peer)
+    end
+end
+end
+
+@testset "a refused registration preserves the caller and existing registrations" begin
+    IP.shutdown!()
+    state = IP.init!()
+    pd = IP.PollState(IP.SysFD(5), UInt64(17))
+    # A null handle on Windows, an out-of-range descriptor on Unix.
+    bad = Sys.iswindows() ? IP.SysFD(0) : typemax(Cint)
+    fd, peer = _el_socketpair_stream()
+    try
+        @test_throws SystemError IP.register!(bad; pollstate = pd)
+        @test isempty(state.registrations)
+        @test isempty(state.registrations_by_token)
+        @test all(slot -> (@atomic slot.registration) === nothing, state.ready_cache)
+
+        live = IP.register!(fd; mode = IP.PollMode.READ)
+        if !isempty(state.ready_cache)
+            # Make the next attempt collide with the live socket.
+            @atomic state.next_token = live.token + UInt64(length(state.ready_cache) - 1)
+        end
+        err = try
+            IP.register!(bad; pollstate = pd)
+        catch e
+            e
+        end
+        @test err isa SystemError && err.errnum == Base.Libc.EBADF
+        @test IP.current_registration(pd) === nothing
+        @test (pd.sysfd, pd.token) == (IP.SysFD(5), UInt64(17))
+        @test only(values(state.registrations)) === live
+        @test only(values(state.registrations_by_token)) === live
+        @static if Sys.iswindows()
+            @test only(values(state.backend_state.by_fd)).token == live.token
+            @test all(r -> r.token == live.token, values(state.backend_state.by_ptr))
+        else
+            # The displaced socket must still receive events without the lock.
+            lock(state.lock) do
+                _el_write_byte(peer, 0x42)
+                ready() = (@atomic :acquire live.read_waiter.state) === IP._POLLWAKE_READY
+                @test Base.timedwait(ready, 30.0) == :ok
+            end
+            @test _el_read_byte(fd) == 0x42
+        end
+    finally
+        IP.shutdown!()
+        _el_close_fd(fd)
+        _el_close_fd(peer)
+    end
+end
+
+@testset "lazy poller and readiness cache" begin
+    # A fresh process loading Reseau must not eagerly start the poller thread.
+    project = dirname(Base.active_project())
+    out = read(
+        `$(Base.julia_cmd()) --startup-file=no --project=$project -e 'using Reseau; println(@atomic :acquire Reseau.IOPoll.POLLER[].running)'`,
+        String,
+    )
+    @test strip(out) == "false"
+
+    state = IP.Poller()
+    @test isempty(state.ready_cache)
+    IP._init_ready_cache!(state)
+    @static if !Sys.iswindows()
+        first = IP._new_registration(IP.SysFD(5), UInt64(1), IP.PollMode.READ)
+        token = first.token + UInt64(IP._READY_CACHE_SIZE)
+        other = IP._new_registration(IP.SysFD(6), token, IP.PollMode.READ)
+        state.registrations_by_token[first.token] = first
+        slot = state.ready_cache[IP._ready_index(token)]
+        @atomic :release slot.registration = other
+        # A collision still delivers readiness to the displaced registration.
+        IP._dispatch_ready_event!(state, IP.PollEvent(first.fd, first.token, IP.PollMode.READ, false))
+        @test (@atomic :acquire first.read_waiter.state) === IP._POLLWAKE_READY
+        @test (@atomic :acquire other.read_waiter.state) === nothing
+        delete!(state.registrations_by_token, first.token)
+        IP._uncache_locked!(state, first)
+        @test (@atomic :acquire slot.registration) === other
+        @test IP._ready_registration(state, first.token) === nothing
+
+        IP._dispatch_ready_event!(state, IP.PollEvent(first.fd, token, IP.PollMode.READ, true))
+        @test !(@atomic :acquire other.event_err)
+        ready = IP.PollEvent(other.fd, token, IP.PollMode.READ, true)
+        IP._dispatch_ready_event!(state, ready)
+        @test (@atomic :acquire other.read_waiter.state) === IP._POLLWAKE_READY
+        @test (@atomic :acquire other.event_err)
+        @test (@allocated IP._dispatch_ready_event!(state, ready)) == 0
+        IP._uncache_locked!(state, other)
+        @test IP._ready_registration(state, token) === nothing
+    end
+
+    @test IP._poll_delay_ns(state) == Int64(-1)
+    @test (@allocated IP._poll_delay_ns(state)) == 0
 end

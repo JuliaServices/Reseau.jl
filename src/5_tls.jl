@@ -17,7 +17,6 @@ using OpenSSL_jll
 using NetworkOptions
 using Random
 using ..Reseau: ByteMemory, MutableByteBuffer
-using ..Reseau: @gcsafe_ccall
 using ..Reseau.IOPoll
 using ..Reseau.TCP
 using ..Reseau.HostResolvers
@@ -34,10 +33,13 @@ operation-specific handling.
 """
 const DeadlineExceededError = IOPoll.DeadlineExceededError
 
-# Use bundled string paths instead of LazyLibrary operands so trim-compiled apps
-# avoid the dynamic `dlopen(::LazyLibrary)` callback path at runtime.
-_LIBSSL_PATH::String = string(OpenSSL_jll.libssl_path)
-_LIBCRYPTO_PATH::String = string(OpenSSL_jll.libcrypto_path)
+# Every OpenSSL call in this module names its library with the JLL's own
+# `libcrypto` binding, imported here under a local name. That binding is the
+# artifact's path, set when the JLL loads, on Julia 1.10 and 1.11; a constant
+# library name on 1.12 and 1.13; and a constant `LazyLibrary` from 1.14. Do not
+# copy it into a variable of this module: a compiler, or a tool that bundles a
+# compiled program, could then no longer tell which library the calls need.
+using OpenSSL_jll: libcrypto as _LIBCRYPTO_PATH
 
 const TLS1_2_VERSION = UInt16(0x0303)
 const TLS1_3_VERSION = UInt16(0x0304)
@@ -147,13 +149,14 @@ end
 struct _TLSLocalIdentityCacheKey
     cert_file::String
     key_file::String
+    key_passphrase::Union{Nothing, String}
 end
 
 @inline Base.:(==)(a::_TLSLocalIdentityCacheKey, b::_TLSLocalIdentityCacheKey) =
-    a.cert_file == b.cert_file && a.key_file == b.key_file
+    a.cert_file == b.cert_file && a.key_file == b.key_file && a.key_passphrase == b.key_passphrase
 
 @inline Base.hash(key::_TLSLocalIdentityCacheKey, h::UInt) =
-    hash(key.key_file, hash(key.cert_file, h))
+    hash(key.key_passphrase, hash(key.key_file, hash(key.cert_file, h)))
 
 struct _TLSLocalIdentityCacheEntry
     fingerprint::_TLSLocalIdentityFingerprint
@@ -189,8 +192,8 @@ end
     return _TLSLocalIdentityCacheEntry(entry.fingerprint, entry.certificate_chain, _up_ref_evp_pkey!(entry.private_key))
 end
 
-@inline function _tls_local_identity_cache_key(cert_file::String, key_file::String)::_TLSLocalIdentityCacheKey
-    return _TLSLocalIdentityCacheKey(cert_file, key_file)
+@inline function _tls_local_identity_cache_key(cert_file::String, key_file::String, key_passphrase::Union{Nothing, String})::_TLSLocalIdentityCacheKey
+    return _TLSLocalIdentityCacheKey(cert_file, key_file, key_passphrase)
 end
 
 function _tls_local_identity_fingerprint(cert_file::AbstractString, key_file::AbstractString)::_TLSLocalIdentityFingerprint
@@ -204,8 +207,8 @@ function _tls_local_identity_fingerprint(cert_file::AbstractString, key_file::Ab
     )
 end
 
-function _tls_cached_local_identity(cert_file::AbstractString, key_file::AbstractString)::_TLSLocalIdentityCacheEntry
-    cache_key = _tls_local_identity_cache_key(cert_file, key_file)
+function _tls_cached_local_identity(cert_file::AbstractString, key_file::AbstractString, key_passphrase::Union{Nothing, String} = nothing)::_TLSLocalIdentityCacheEntry
+    cache_key = _tls_local_identity_cache_key(cert_file, key_file, key_passphrase)
     fingerprint = _tls_local_identity_fingerprint(cert_file, key_file)
     lock(_TLS_LOCAL_IDENTITY_CACHE_LOCK)
     try
@@ -225,7 +228,7 @@ function _tls_cached_local_identity(cert_file::AbstractString, key_file::Abstrac
     private_key = Ptr{Cvoid}(C_NULL)
     try
         certificate_chain = _tls13_load_x509_pem_chain(cert_pem)
-        private_key = _tls13_load_private_key_pem(key_pem)
+        private_key = _tls13_load_private_key_pem(key_pem, key_passphrase)
     finally
         _securezero!(key_pem)
     end
@@ -290,6 +293,11 @@ Keyword arguments:
 - `client_auth`: server-side client certificate policy.
 - `cert_file` / `key_file`: PEM-encoded certificate chain and private key. Servers must
   provide both; clients may provide both for mutual TLS.
+- `key_passphrase`: passphrase for an encrypted `key_file`. It cannot contain null
+  characters, and an unencrypted key ignores it. The key is loaded at the first handshake
+  that needs it, not by `Config` or `listen`, so a server with a wrong or missing
+  passphrase still listens and each handshake throws `TLSError`. A client loads its key
+  only when the server asks for a certificate.
 - `ca_file`: CA bundle or CA directory used to verify remote servers.
 - `ca_dir`: additional CA directory used together with `ca_file`. Each explicit source
   must contain usable PEM certificates. If both are omitted, client verification uses
@@ -310,11 +318,11 @@ Keyword arguments:
 Copy an existing config with `Config(cfg::Config; kwargs...)`, passing only the settings
 above that should change. The copy shares `cfg`'s session caches, session-ticket keys,
 and loaded local identity, so a per-connection copy that only sets `server_name` or
-`handshake_timeout_ns` keeps resuming sessions; changing `cert_file` or `key_file` gives
-the copy its own identity state. Use this instead of rebuilding a `Config` field by
-field: the private fields and their order are not part of the API. The copy keywords
-take exactly the field types (`String` rather than any `AbstractString`), which keeps a
-copy built from another config's fields resolvable under `--trim`.
+`handshake_timeout_ns` keeps resuming sessions; changing `cert_file`, `key_file`, or
+`key_passphrase` gives the copy its own identity state. Use this instead of rebuilding a
+`Config` field by field: the private fields and their order are not part of the API. The
+copy keywords take exactly the field types (`String` rather than any `AbstractString`),
+which keeps a copy built from another config's fields resolvable under `--trim`.
 
 Returns a reusable immutable `Config`.
 
@@ -327,6 +335,7 @@ struct Config
     client_auth::ClientAuthMode.T
     cert_file::Union{Nothing, String}
     key_file::Union{Nothing, String}
+    key_passphrase::Union{Nothing,String}
     ca_file::Union{Nothing, String}
     client_ca_file::Union{Nothing, String}
     alpn_protocols::Vector{String}
@@ -366,6 +375,7 @@ const _TLS_POLICY_AUTO = UInt8(3)
         server_name::Union{Nothing, AbstractString},
         cert_file::Union{Nothing, AbstractString},
         key_file::Union{Nothing, AbstractString},
+        key_passphrase::Union{Nothing, AbstractString},
         ca_file::Union{Nothing, AbstractString},
         client_ca_file::Union{Nothing, AbstractString},
     )
@@ -373,6 +383,7 @@ const _TLS_POLICY_AUTO = UInt8(3)
         server_name === nothing ? nothing : String(server_name),
         cert_file === nothing ? nothing : abspath(String(cert_file)),
         key_file === nothing ? nothing : abspath(String(key_file)),
+        key_passphrase === nothing ? nothing : String(key_passphrase),
         ca_file === nothing ? nothing : String(ca_file),
         client_ca_file === nothing ? nothing : String(client_ca_file),
     )
@@ -381,11 +392,13 @@ end
 @inline function _check_config_settings!(
         cert_file::Union{Nothing, String},
         key_file::Union{Nothing, String},
+        key_passphrase::Union{Nothing, String},
         handshake_timeout_ns::Int64,
         min_version::Union{Nothing, UInt16},
         max_version::Union{Nothing, UInt16},
     )
     (cert_file === nothing) == (key_file === nothing) || throw(ConfigError("both `cert_file` and `key_file` must be set together"))
+    key_passphrase !== nothing && findfirst('\0', key_passphrase) !== nothing && throw(ConfigError("`key_passphrase` cannot contain null characters"))
     handshake_timeout_ns < 0 && throw(ConfigError("handshake_timeout_ns must be >= 0"))
     min_version !== nothing && _require_supported_tls_version!("min_version", min_version::UInt16)
     max_version !== nothing && _require_supported_tls_version!("max_version", max_version::UInt16)
@@ -414,10 +427,11 @@ function Config(
         _verification_time_s::Union{Nothing, Int64} = nothing,
         ca_dir::Union{Nothing, AbstractString} = nothing,
         client_ca_dir::Union{Nothing, AbstractString} = nothing,
+        key_passphrase::Union{Nothing, AbstractString} = nothing,
     )
-    server_name_s, cert_file_s, key_file_s, ca_file_s, client_ca_file_s =
-        _config_owned_paths(server_name, cert_file, key_file, ca_file, client_ca_file)
-    _check_config_settings!(cert_file_s, key_file_s, Int64(handshake_timeout_ns), min_version, max_version)
+    server_name_s, cert_file_s, key_file_s, key_passphrase_s, ca_file_s, client_ca_file_s =
+        _config_owned_paths(server_name, cert_file, key_file, key_passphrase, ca_file, client_ca_file)
+    _check_config_settings!(cert_file_s, key_file_s, key_passphrase_s, Int64(handshake_timeout_ns), min_version, max_version)
     return Config(
         server_name_s,
         verify_peer,
@@ -425,6 +439,7 @@ function Config(
         client_auth,
         cert_file_s,
         key_file_s,
+        key_passphrase_s,
         ca_file_s,
         client_ca_file_s,
         copy(alpn_protocols),
@@ -453,6 +468,7 @@ function Config(;
         client_auth::ClientAuthMode.T = ClientAuthMode.NoClientCert,
         cert_file::Union{Nothing, AbstractString} = nothing,
         key_file::Union{Nothing, AbstractString} = nothing,
+        key_passphrase::Union{Nothing, AbstractString} = nothing,
         ca_file::Union{Nothing, AbstractString} = nothing,
         client_ca_file::Union{Nothing, AbstractString} = nothing,
         alpn_protocols::Vector{String} = String[],
@@ -485,6 +501,7 @@ function Config(;
         _verification_time_s,
         ca_dir === nothing ? nothing : String(ca_dir),
         client_ca_dir === nothing ? nothing : String(client_ca_dir),
+        key_passphrase === nothing ? nothing : String(key_passphrase),
     )
 end
 
@@ -501,6 +518,7 @@ end
         client_auth::ClientAuthMode.T = cfg.client_auth,
         cert_file::Union{Nothing, String} = cfg.cert_file,
         key_file::Union{Nothing, String} = cfg.key_file,
+        key_passphrase::Union{Nothing, String} = cfg.key_passphrase,
         ca_file::Union{Nothing, String} = cfg.ca_file,
         client_ca_file::Union{Nothing, String} = cfg.client_ca_file,
         ca_dir::Union{Nothing, String} = cfg.ca_dir,
@@ -512,15 +530,14 @@ end
         max_version::Union{Nothing, UInt16} = cfg.max_version,
         session_tickets_disabled::Bool = cfg.session_tickets_disabled,
     )
-    # An untouched credential keyword is the very object stored in `cfg`. The loaded
-    # identity is filled lazily from `cert_file`/`key_file` and does not record which
-    # files it came from, so only a copy with the same credential objects may share it;
-    # any other copy starts from empty identity state. Session caches and ticket keys
-    # are keyed by peer and stay shared, which keeps per-connection copies resuming.
-    same_identity = cert_file === cfg.cert_file && key_file === cfg.key_file
+    # Identity state loads lazily and does not record which cert, key and passphrase it
+    # came from, so a copy that changes any of them starts empty instead of using the
+    # other config's key. `===` compares String contents, so an equal value still shares.
+    same_identity = cert_file === cfg.cert_file && key_file === cfg.key_file &&
+        key_passphrase === cfg.key_passphrase
     cert_file_s = cert_file === nothing ? nothing : abspath(cert_file)
     key_file_s = key_file === nothing ? nothing : abspath(key_file)
-    _check_config_settings!(cert_file_s, key_file_s, handshake_timeout_ns, min_version, max_version)
+    _check_config_settings!(cert_file_s, key_file_s, key_passphrase, handshake_timeout_ns, min_version, max_version)
     client_identity = same_identity ? cfg._client_identity : _TLSLocalIdentityState()
     server_identity = same_identity ? cfg._server_identity : _TLSLocalIdentityState()
     return Config(
@@ -530,6 +547,7 @@ end
         client_auth,
         cert_file_s,
         key_file_s,
+        key_passphrase,
         ca_file,
         client_ca_file,
         copy(alpn_protocols),
@@ -585,6 +603,7 @@ function Config(
         client_auth,
         cert_file,
         key_file,
+        nothing,
         ca_file,
         client_ca_file,
         alpn_protocols,
@@ -604,6 +623,20 @@ function Config(
         nothing,
         nothing,
     )
+end
+
+function Base.show(io::IO, config::Config)
+    print(io, "TLS.Config(")
+    sep = ""
+    for name in fieldnames(Config)
+        startswith(String(name), "_") && continue
+        value = getfield(config, name)
+        print(io, sep, name, " = ")
+        name === :key_passphrase && value !== nothing ? print(io, "\"***\"") : show(io, value)
+        sep = ", "
+    end
+    print(io, ")")
+    return nothing
 end
 
 const _NATIVE_DEFAULT_CURVE_PREFERENCES = (
@@ -742,20 +775,9 @@ struct Listener
 end
 
 function __init__()
-    # Module initialization ensures OpenSSL-backed primitive helpers are ready
-    # before any TLS handshake or record code reaches into EVP/X509 routines.
-    global _LIBCRYPTO_PATH = OpenSSL_jll.libcrypto_path
-    global _LIBSSL_PATH = OpenSSL_jll.libssl_path
+    # Nothing here calls into OpenSSL. libcrypto initializes itself on its first
+    # call, so a program that never uses TLS does no OpenSSL work at startup.
     empty!(_TLS_LOCAL_IDENTITY_CACHE)
-    # `opts` is `uint64_t` in the C prototype; Culong is 32 bits on i686 and Windows.
-    _ = @gcsafe_ccall _LIBSSL_PATH.OPENSSL_init_ssl(
-        UInt64(0)::UInt64,
-        C_NULL::Ptr{Cvoid},
-    )::Cint
-    _init_x25519_pkey_id!()
-    _init_p256_group_nid!()
-    _init_p384_group_nid!()
-    _init_p521_group_nid!()
     return nothing
 end
 
@@ -824,7 +846,7 @@ function _tls_local_identity(config::Config; is_server::Bool)::Union{Nothing, _T
     lock(state.lock)
     try
         if state.private_key == C_NULL
-            entry = _tls_cached_local_identity(cert_file::String, key_file)
+            entry = _tls_cached_local_identity(cert_file::String, key_file, config.key_passphrase)
             state.certificate_chain = entry.certificate_chain
             state.private_key = entry.private_key
             state.shared_cache = false
@@ -851,6 +873,9 @@ function _openssl_error_message()::String
     end
     nul = findfirst(==(0x00), buf)
     msg_len = nul === nothing ? length(buf) : (nul - 1)
+    # A failure can queue several errors; drop the rest so the next failure on this
+    # thread reports its own reason.
+    ccall((:ERR_clear_error, _LIBCRYPTO_PATH), Cvoid, ())
     return String(buf[1:msg_len])
 end
 
@@ -1626,6 +1651,9 @@ function _native_tls_auto_client_handshake!(conn::Conn)::Nothing
         raw_server_hello = copy(state13.server_hello_raw)
         client_hello12 = _unmarshal_client_hello(raw_client_hello)
         client_hello12 === nothing && throw(ArgumentError("tls: malformed native mixed-version ClientHello"))
+        # SNI never carries an IP literal, so the parsed hello has lost that name;
+        # certificate verification needs it, as on the exact TLS 1.2 path.
+        client_hello12.server_name = client_hello.server_name
         state12 = _TLS12ClientHandshakeState(client_hello12, session12)
         state12_native = _activate_native_tls12_state!(conn, native_state13)
         io12 = _TLS12HandshakeRecordIO(conn.tcp, state12_native)

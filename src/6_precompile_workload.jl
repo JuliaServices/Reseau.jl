@@ -168,13 +168,15 @@ function _pc_wait_task_done(task::Task, timeout_s::Float64 = Float64(_PC_OP_TIME
     return nothing
 end
 
-function _pc_workload_enabled(name::AbstractString)::Bool
+# A trimmed image needs the compile hints but should only open sockets when
+# a workload is explicitly selected. Older Julia versions have no trim flag.
+_pc_trim_build() = hasfield(Base.JLOptions, :trim) && Base.JLOptions().trim != 0
+
+function _pc_workloads(trim_build::Bool = _pc_trim_build())
     only = strip(get(ENV, "RESEAU_PRECOMPILE_ONLY", ""))
-    isempty(only) && return true
-    for part in split(only, ',')
-        strip(part) == name && return true
-    end
-    return false
+    isempty(only) && return trim_build ? String[] : nothing
+    parts = strip.(split(only, ','))
+    return String[part for part in parts if !isempty(part) && part != "none"]
 end
 
 function _pc_run_eventloops_workload!()
@@ -858,14 +860,15 @@ function _pc_run_tls_workload!()
     return nothing
 end
 
-function _pc_run_selected_workloads!()::Nothing
-    _pc_workload_enabled("eventloops") && _pc_run_eventloops_workload!()
-    _pc_workload_enabled("internal_poll") && _pc_run_internal_poll_workload!()
-    _pc_workload_enabled("socket_ops") && _pc_run_socket_ops_workload!()
-    _pc_workload_enabled("udp") && _pc_run_udp_workload!()
-    _pc_workload_enabled("tcp") && _pc_run_tcp_workload!()
-    _pc_workload_enabled("host_resolvers") && _pc_run_host_resolvers_workload!()
-    _pc_workload_enabled("tls") && _pc_run_tls_workload!()
+function _pc_run_selected_workloads!(selected = _pc_workloads())::Nothing
+    enabled(name) = selected === nothing || name in selected
+    enabled("eventloops") && _pc_run_eventloops_workload!()
+    enabled("internal_poll") && _pc_run_internal_poll_workload!()
+    enabled("socket_ops") && _pc_run_socket_ops_workload!()
+    enabled("udp") && _pc_run_udp_workload!()
+    enabled("tcp") && _pc_run_tcp_workload!()
+    enabled("host_resolvers") && _pc_run_host_resolvers_workload!()
+    enabled("tls") && _pc_run_tls_workload!()
     return nothing
 end
 
@@ -880,11 +883,12 @@ function _pc_compile_unbounded_dials!()::Nothing
     return nothing
 end
 
-function _pc_run_precompile_workloads!()::Nothing
+function _pc_run_precompile_workloads!(selected = _pc_workloads())::Nothing
+    selected !== nothing && isempty(selected) && return _pc_compile_unbounded_dials!()
     IP.__init__()
     @assert isassigned(IP.POLLER)
     try
-        _pc_run_selected_workloads!()
+        _pc_run_selected_workloads!(selected)
     catch err
         # The workloads only warm the compiler. A machine where loopback I/O is
         # blocked or too slow must still be able to load Reseau and the packages
