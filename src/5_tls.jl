@@ -17,7 +17,6 @@ using OpenSSL_jll
 using NetworkOptions
 using Random
 using ..Reseau: ByteMemory, MutableByteBuffer
-using ..Reseau: @gcsafe_ccall
 using ..Reseau.IOPoll
 using ..Reseau.TCP
 using ..Reseau.HostResolvers
@@ -34,10 +33,13 @@ operation-specific handling.
 """
 const DeadlineExceededError = IOPoll.DeadlineExceededError
 
-# Use bundled string paths instead of LazyLibrary operands so trim-compiled apps
-# avoid the dynamic `dlopen(::LazyLibrary)` callback path at runtime.
-_LIBSSL_PATH::String = string(OpenSSL_jll.libssl_path)
-_LIBCRYPTO_PATH::String = string(OpenSSL_jll.libcrypto_path)
+# Every OpenSSL call in this module names its library with the JLL's own
+# `libcrypto` binding, imported here under a local name. That binding is the
+# artifact's path, set when the JLL loads, on Julia 1.10 and 1.11; a constant
+# library name on 1.12 and 1.13; and a constant `LazyLibrary` from 1.14. Do not
+# copy it into a variable of this module: a compiler, or a tool that bundles a
+# compiled program, could then no longer tell which library the calls need.
+using OpenSSL_jll: libcrypto as _LIBCRYPTO_PATH
 
 const TLS1_2_VERSION = UInt16(0x0303)
 const TLS1_3_VERSION = UInt16(0x0304)
@@ -773,20 +775,9 @@ struct Listener
 end
 
 function __init__()
-    # Module initialization ensures OpenSSL-backed primitive helpers are ready
-    # before any TLS handshake or record code reaches into EVP/X509 routines.
-    global _LIBCRYPTO_PATH = OpenSSL_jll.libcrypto_path
-    global _LIBSSL_PATH = OpenSSL_jll.libssl_path
+    # Nothing here calls into OpenSSL. libcrypto initializes itself on its first
+    # call, so a program that never uses TLS does no OpenSSL work at startup.
     empty!(_TLS_LOCAL_IDENTITY_CACHE)
-    # `opts` is `uint64_t` in the C prototype; Culong is 32 bits on i686 and Windows.
-    _ = @gcsafe_ccall _LIBSSL_PATH.OPENSSL_init_ssl(
-        UInt64(0)::UInt64,
-        C_NULL::Ptr{Cvoid},
-    )::Cint
-    _init_x25519_pkey_id!()
-    _init_p256_group_nid!()
-    _init_p384_group_nid!()
-    _init_p521_group_nid!()
     return nothing
 end
 
