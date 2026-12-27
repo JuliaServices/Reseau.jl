@@ -195,7 +195,6 @@ to install record keys and emit post-handshake tickets.
 """
 mutable struct _TLS13ServerHandshakeState
     client_hello::_ClientHelloMsg
-    client_hello_raw::Vector{UInt8}
     cipher_suite::UInt16
     cipher_spec::_TLS13CipherSpec
     transcript::_TLS13TranscriptState
@@ -229,7 +228,6 @@ function _TLS13ServerHandshakeState(config)::_TLS13ServerHandshakeState
     identity === nothing && throw(ArgumentError("tls13 native server requires cert_file"))
     return _TLS13ServerHandshakeState(
         _ClientHelloMsg(),
-        UInt8[],
         UInt16(0),
         _TLS13_AES_128_GCM_SHA256,
         _new_tls13_handshake_transcript(_HASH_SHA256),
@@ -264,7 +262,8 @@ function _securezero_tls13_server_handshake_state!(state::_TLS13ServerHandshakeS
     state.private_key == C_NULL || _free_evp_pkey!(state.private_key)
     state.private_key = C_NULL
     state.client_leaf_public_key = nothing
-    _securezero!(state.client_hello_raw)
+    original = state.client_hello.original
+    original === nothing || _securezero!(original)
     _securezero!(state.shared_secret)
     _securezero!(state.psk)
     session = state.resumption_session
@@ -378,11 +377,7 @@ function _tls13_illegal_client_hello_change(client_hello::_ClientHelloMsg, first
             filter(_tls13_hrr_fixed_extension, first_hello.extensions)
 end
 
-function _tls13_set_client_hello!(
-    state::_TLS13ServerHandshakeState,
-    raw::Vector{UInt8},
-    parsed::_HandshakeMessage = _unmarshal_handshake_message_or_fail(raw),
-)::Nothing
+function _tls13_set_client_hello!(state::_TLS13ServerHandshakeState, parsed::_HandshakeMessage)::Nothing
     parsed isa _ClientHelloMsg ||
         _tls_fail(_TLS_ALERT_UNEXPECTED_MESSAGE, "tls13 server handshake expected ClientHello")
     client_hello = parsed::_ClientHelloMsg
@@ -398,18 +393,17 @@ function _tls13_set_client_hello!(
     client_hello.quic_transport_parameters === nothing ||
         _tls_fail(_TLS_ALERT_UNSUPPORTED_EXTENSION, "tls: client sent an unexpected quic_transport_parameters extension")
     state.client_hello = client_hello
-    state.client_hello_raw = raw
     return nothing
 end
 
 function _read_client_hello!(state::_TLS13ServerHandshakeState, io)::Nothing
     raw = _read_handshake_bytes!(io)
-    _tls13_set_client_hello!(state, raw)
+    _tls13_set_client_hello!(state, _unmarshal_handshake_message_or_fail(raw))
     return nothing
 end
 
 function _send_hello_retry_request!(state::_TLS13ServerHandshakeState, io, selected_group::UInt16)::Nothing
-    _transcript_update!(state.transcript, state.client_hello_raw)
+    _transcript_update!(state.transcript, state.client_hello.original::Vector{UInt8})
     ch_hash = _transcript_digest(state.transcript)
     transcript = _new_tls13_handshake_transcript(state.cipher_spec.hash_kind)
     _transcript_update!(transcript, _tls13_message_hash_frame(ch_hash))
@@ -444,7 +438,6 @@ function _read_second_client_hello!(state::_TLS13ServerHandshakeState, io, selec
     _tls13_illegal_client_hello_change(client_hello, first_hello) &&
         _tls_fail(_TLS_ALERT_ILLEGAL_PARAMETER, "tls: client illegally modified second ClientHello")
     state.client_hello = client_hello
-    state.client_hello_raw = raw
     return nothing
 end
 
@@ -545,7 +538,7 @@ end
 
 function _send_server_hello!(state::_TLS13ServerHandshakeState, io)::Nothing
     server_share = _tls13_server_key_share!(state, state.selected_group)
-    _transcript_update!(state.transcript, state.client_hello_raw)
+    _transcript_update!(state.transcript, state.client_hello.original::Vector{UInt8})
     rng = Random.RandomDevice()
     server_hello = _ServerHelloMsg()
     server_hello.vers = TLS1_2_VERSION

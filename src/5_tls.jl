@@ -1687,7 +1687,7 @@ function _native_tls_auto_server_handshake!(conn::Conn)::Nothing
     if negotiated_version == TLS1_3_VERSION
         state13 = _TLS13ServerHandshakeState(conn.config)
         try
-            _tls13_set_client_hello!(state13, raw_client_hello, client_hello)
+            _tls13_set_client_hello!(state13, client_hello)
             _server_handshake_tls13_after_client_hello!(state13, io13, conn.config)
             _finish_native_tls13_server_handshake!(conn, state13)
         finally

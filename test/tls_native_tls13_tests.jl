@@ -219,12 +219,11 @@ end
             valid_hello = TLN._tls13_client_hello(client_config)
             raw = TLN._marshal_client_hello(valid_hello)
             parsed = TLN._unmarshal_handshake_message_or_fail(view(raw, :))
-            @test TLN._tls13_set_client_hello!(valid_state, raw, parsed) === nothing
+            @test TLN._tls13_set_client_hello!(valid_state, parsed) === nothing
             @test valid_state.client_hello === parsed
-            @test valid_state.client_hello_raw === raw
             @test parsed.original == raw && parsed.original !== raw
-            parsed.early_data = true
-            @test_throws TLN._TLSAlertError TLN._tls13_set_client_hello!(valid_state, raw, parsed)
+            fill!(raw, 0x00)
+            @test valid_state.client_hello.original == TLN._marshal_client_hello(valid_hello)
         finally
             TLN._securezero_tls13_server_handshake_state!(valid_state)
         end
@@ -263,7 +262,7 @@ end
                     hello = TLN._tls13_client_hello(client_config)
                     configure!(hello)
                     err = try
-                        TLN._tls13_set_client_hello!(state, TLN._marshal_client_hello(hello))
+                        TLN._read_client_hello!(state, _TLS13ServerFlightIO([TLN._marshal_client_hello(hello)]))
                         nothing
                     catch ex
                         ex
@@ -288,7 +287,7 @@ end
             hello = TLN._tls13_client_hello(_tls13_native_client_config())
             # The server certificate carries an RSA key; only ECDSA is offered.
             hello.supported_signature_algorithms = UInt16[TLN._TLS_SIGNATURE_ECDSA_SECP256R1_SHA256]
-            TLN._tls13_set_client_hello!(state, TLN._marshal_client_hello(hello))
+            TLN._read_client_hello!(state, _TLS13ServerFlightIO([TLN._marshal_client_hello(hello)]))
             err = try
                 TLN._prepare_server_negotiation!(state, _TLS13ServerFlightIO(Vector{UInt8}[]), server_config)
                 nothing
