@@ -1112,7 +1112,7 @@ function _backend_poll_once!(state::Poller, delay_ns::Int64)::Int32
             # consumed the coalescing latch must always be cleared. Leaving it set
             # after a zero-timeout poll can suppress the next real wake and strand
             # later timers or deadline updates behind an infinite GQCS wait.
-            @atomic :release backend.wake_sig = UInt32(0)
+            @atomic backend.wake_sig = UInt32(0)
             continue
         end
         entry.overlapped == C_NULL && continue

@@ -277,9 +277,7 @@ function register!(fd::FD)
     lock(pd.lock)
     try
         _set_nonblocking!(fd.sysfd)
-        registration = register!(fd.sysfd; mode = PollMode.READWRITE, pollstate = pd)
-        pd.sysfd = fd.sysfd
-        pd.token = registration.token
+        register!(fd.sysfd; mode = PollMode.READWRITE, pollstate = pd)
         @atomic :release pd.pollable = true
         @atomic :release pd.closing = false
         @atomic :release pd.event_err = false
