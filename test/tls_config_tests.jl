@@ -36,6 +36,13 @@ end
     @test TL.DeadlineExceededError === NC.DeadlineExceededError
     @test TL.DeadlineExceededError === IP.DeadlineExceededError
 
+    @testset "libcrypto reference for native images" begin
+        # TLS calls name the JLL's own binding, so a compiler sees the same
+        # library operand the JLL defines.
+        @test TL._LIBCRYPTO_PATH === TL.OpenSSL_jll.libcrypto
+        @test isconst(TL, :_LIBCRYPTO_PATH) == isconst(TL.OpenSSL_jll, :libcrypto)
+    end
+
     @testset "config copy and legacy positional form" begin
         base = TL.Config(
             server_name = "base.example",
