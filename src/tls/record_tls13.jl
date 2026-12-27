@@ -144,11 +144,15 @@ function _with_server_flight(f::F, io::_TLS13HandshakeRecordIO{TCP.Conn}) where 
     flight = _TLS13ServerFlight(io.tcp, sizehint!(UInt8[], 2048))
     try
         f(_TLS13HandshakeRecordIO(flight, io.state))
-    finally
-        # Send sealed records before switching keys, reading the peer, or
-        # sending a fatal alert that uses the next record sequence number.
-        _flush_server_flight!(flight)
+    catch err
+        # A local fatal alert uses the next record sequence number. Flush its
+        # predecessors first, but never start another write on cancellation.
+        if err isa ArgumentError || (err isa _TLSAlertError && !err.from_peer)
+            _flush_server_flight!(flight)
+        end
+        rethrow()
     end
+    _flush_server_flight!(flight)
     return nothing
 end
 

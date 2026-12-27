@@ -945,6 +945,12 @@ end
             @test err isa TLN._TLSAlertError && err.from_peer && err.alert == TLN._TLS_ALERT_INTERNAL_ERROR
 
             close(server_tcp)
+            # Cancellation must not start a socket write that can block or
+            # replace the interrupt with a transport error.
+            @test_throws InterruptException TLN._with_server_flight(io) do flight
+                TLN._write_handshake_bytes!(flight, small)
+                throw(InterruptException())
+            end
             flight = TLN._TLS13ServerFlight(server_tcp, UInt8[])
             TLN._tls13_write_record!(flight, server, TLN._TLS_RECORD_TYPE_HANDSHAKE, small)
             @test_throws NCN.NetClosingError TLN._flush_server_flight!(flight)
