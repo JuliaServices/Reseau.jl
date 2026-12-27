@@ -31,7 +31,7 @@ function _tls12_generate_test_ed25519_pkey()::Ptr{Cvoid}
         (:EVP_PKEY_new_raw_private_key, TL12H._LIBCRYPTO_PATH),
         Ptr{Cvoid},
         (Cint, Ptr{Cvoid}, Ptr{UInt8}, Csize_t),
-        TL12H._init_ed25519_pkey_id!(),
+        TL12H._ED25519_PKEY_ID,
         C_NULL,
         pointer(key_bytes),
         Csize_t(length(key_bytes)),

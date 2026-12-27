@@ -17,7 +17,6 @@ using OpenSSL_jll
 using NetworkOptions
 using Random
 using ..Reseau: ByteMemory, MutableByteBuffer
-using ..Reseau: @gcsafe_ccall
 using ..Reseau.IOPoll
 using ..Reseau.TCP
 using ..Reseau.HostResolvers
@@ -34,9 +33,8 @@ operation-specific handling.
 """
 const DeadlineExceededError = IOPoll.DeadlineExceededError
 
-# Use bundled string paths instead of LazyLibrary operands so trim-compiled apps
+# Use the bundled string path instead of a LazyLibrary operand so trim-compiled apps
 # avoid the dynamic `dlopen(::LazyLibrary)` callback path at runtime.
-_LIBSSL_PATH::String = string(OpenSSL_jll.libssl_path)
 _LIBCRYPTO_PATH::String = string(OpenSSL_jll.libcrypto_path)
 
 const TLS1_2_VERSION = UInt16(0x0303)
@@ -773,20 +771,10 @@ struct Listener
 end
 
 function __init__()
-    # Module initialization ensures OpenSSL-backed primitive helpers are ready
-    # before any TLS handshake or record code reaches into EVP/X509 routines.
+    # Nothing here calls into OpenSSL. libcrypto initializes itself on its first
+    # call, so a program that never uses TLS does no OpenSSL work at startup.
     global _LIBCRYPTO_PATH = OpenSSL_jll.libcrypto_path
-    global _LIBSSL_PATH = OpenSSL_jll.libssl_path
     empty!(_TLS_LOCAL_IDENTITY_CACHE)
-    # `opts` is `uint64_t` in the C prototype; Culong is 32 bits on i686 and Windows.
-    _ = @gcsafe_ccall _LIBSSL_PATH.OPENSSL_init_ssl(
-        UInt64(0)::UInt64,
-        C_NULL::Ptr{Cvoid},
-    )::Cint
-    _init_x25519_pkey_id!()
-    _init_p256_group_nid!()
-    _init_p384_group_nid!()
-    _init_p521_group_nid!()
     return nothing
 end
 
