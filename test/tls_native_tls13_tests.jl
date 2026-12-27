@@ -217,7 +217,13 @@ end
         valid_state = TLN._TLS13ServerHandshakeState(server_config)
         try
             valid_hello = TLN._tls13_client_hello(client_config)
-            @test TLN._tls13_set_client_hello!(valid_state, TLN._marshal_client_hello(valid_hello)) === nothing
+            raw = TLN._marshal_client_hello(valid_hello)
+            parsed = TLN._unmarshal_handshake_message_or_fail(view(raw, :))
+            @test TLN._tls13_set_client_hello!(valid_state, parsed) === nothing
+            @test valid_state.client_hello === parsed
+            @test parsed.original == raw && parsed.original !== raw
+            fill!(raw, 0x00)
+            @test valid_state.client_hello.original == TLN._marshal_client_hello(valid_hello)
         finally
             TLN._securezero_tls13_server_handshake_state!(valid_state)
         end
@@ -256,7 +262,7 @@ end
                     hello = TLN._tls13_client_hello(client_config)
                     configure!(hello)
                     err = try
-                        TLN._tls13_set_client_hello!(state, TLN._marshal_client_hello(hello))
+                        TLN._read_client_hello!(state, _TLS13ServerFlightIO([TLN._marshal_client_hello(hello)]))
                         nothing
                     catch ex
                         ex
@@ -281,7 +287,7 @@ end
             hello = TLN._tls13_client_hello(_tls13_native_client_config())
             # The server certificate carries an RSA key; only ECDSA is offered.
             hello.supported_signature_algorithms = UInt16[TLN._TLS_SIGNATURE_ECDSA_SECP256R1_SHA256]
-            TLN._tls13_set_client_hello!(state, TLN._marshal_client_hello(hello))
+            TLN._read_client_hello!(state, _TLS13ServerFlightIO([TLN._marshal_client_hello(hello)]))
             err = try
                 TLN._prepare_server_negotiation!(state, _TLS13ServerFlightIO(Vector{UInt8}[]), server_config)
                 nothing
@@ -901,6 +907,64 @@ end
         end
     end
 
+    @testset "server flights preserve records and flush before a fatal alert" begin
+        listener, client_tcp, server_tcp = _open_tcp_pair()
+        client, server, _, _ = _tls13_record_state_pair()
+        try
+            io = TLN._TLS13HandshakeRecordIO(server_tcp, server)
+            peer = TLN._TLS13HandshakeRecordIO(client_tcp, client)
+            small = TLN._marshal_finished(TLN._FinishedMsg(fill(0x42, 32)))
+            TLN._with_server_flight(io) do flight
+                TLN._write_handshake_bytes!(flight, small)
+                TLN._write_handshake_bytes!(flight, small)
+                @test server.write_cipher.seq == 2
+                _assert_no_pending_tcp_bytes(client_tcp)
+            end
+            @test TLN._read_handshake_bytes!(peer) == small
+            @test TLN._read_handshake_bytes!(peer) == small
+
+            cert = TLN._CertificateMsgTLS13()
+            cert.certificates = [fill(0x01, TLN._TLS13_MAX_PLAINTEXT)]
+            large = TLN._marshal_certificate_tls13(cert)
+            reader = Threads.@spawn TLN._read_handshake_bytes!(peer)
+            @test_throws TLN._TLSAlertError TLN._with_server_flight(io) do flight
+                TLN._write_handshake_bytes!(flight, large)
+                @test 0 < length(flight.tcp.bytes) < TLN._TLS13_MAX_PLAINTEXT
+                TLN._tls_fail(TLN._TLS_ALERT_INTERNAL_ERROR, "failed during flight")
+            end
+            TLN._tls13_write_record!(server_tcp, server, TLN._TLS_RECORD_TYPE_ALERT,
+                UInt8[TLN._TLS_ALERT_LEVEL_FATAL, TLN._TLS_ALERT_INTERNAL_ERROR])
+            @test fetch(reader) == large
+            @test client.read_cipher.seq == 4
+            err = try
+                TLN._tls13_read_record!(client_tcp, client)
+            catch ex
+                ex
+            end
+            @test err isa TLN._TLSAlertError && err.from_peer && err.alert == TLN._TLS_ALERT_INTERNAL_ERROR
+
+            close(server_tcp)
+            # Cancellation must not start a socket write that can block or
+            # replace the interrupt with a transport error.
+            @test_throws InterruptException TLN._with_server_flight(io) do flight
+                TLN._write_handshake_bytes!(flight, small)
+                throw(InterruptException())
+            end
+            flight = TLN._TLS13ServerFlight(server_tcp, UInt8[])
+            TLN._tls13_write_record!(flight, server, TLN._TLS_RECORD_TYPE_HANDSHAKE, small)
+            @test_throws NCN.NetClosingError TLN._flush_server_flight!(flight)
+            @test isempty(flight.bytes)
+            @test TLN._flush_server_flight!(flight) === nothing
+        finally
+            TLN._securezero_tls13_native_client_state!(client)
+            TLN._securezero_tls13_native_client_state!(server)
+            _tls_native_close_quiet!(server_tcp)
+            _tls_native_close_quiet!(client_tcp)
+            _tls_native_close_quiet!(listener)
+            IPN.shutdown!()
+        end
+    end
+
     @testset "dummy change cipher spec is sent once" begin
         IPN.shutdown!()
         listener = nothing
@@ -1391,7 +1455,7 @@ end
         end
     end
 
-    @testset "server aborts resumption when a valid ticket has an invalid binder" begin
+    @testset "server retains an early secret only for an accepted ticket" begin
         config = _tls13_native_server_config()
         state = TLN._TLS13ServerHandshakeState(config)
         keys = TLN._tls_active_session_ticket_keys(config)
@@ -1434,6 +1498,35 @@ end
                 @test occursin("invalid PSK binder", err.message)
             end
             @test !state.using_psk
+            @test state.early_secret === nothing
+
+            early = TLN._tls13_early_secret(TLN._HASH_SHA256, session.secret)
+            key = TLN._tls13_resumption_binder_key(early)
+            try
+                transcript = TLN._new_tls13_binder_transcript(TLN._HASH_SHA256)
+                TLN._transcript_update!(transcript, TLN._marshal_client_hello_without_binders(hello))
+                hello.psk_binders[1] = TLN._tls13_finished_verify_data(TLN._HASH_SHA256, key, transcript)
+                # Even with a correct binder, a ticket without certificates
+                # cannot satisfy a new requirement for client authentication.
+                strict = TLN.Config(config; client_auth = TLN.ClientAuthMode.RequireAnyClientCert)
+                TLN._check_for_resumption!(state, strict)
+                @test !state.using_psk
+                @test state.early_secret === nothing
+
+                TLN._check_for_resumption!(state, config)
+                @test state.using_psk
+                accepted = state.early_secret.secret
+                @test accepted == early.secret
+                state.shared_secret = fill(0x34, 32)
+                TLN._establish_server_handshake_keys!(state)
+                @test all(iszero, accepted)
+                @test state.early_secret === nothing
+                @test isempty(state.shared_secret)
+            finally
+                TLN._securezero!(key)
+                TLN._destroy_tls13_secret!(early)
+                TLN._securezero_tls13_server_session!(session)
+            end
         finally
             TLN._securezero_tls13_server_handshake_state!(state)
             TLN._securezero_tls_session_ticket_keys!(keys)

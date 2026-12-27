@@ -314,8 +314,7 @@ function _tls12_select_server_curve(client_hello::_ClientHelloMsg, config)::UInt
     _tls_fail(_TLS_ALERT_HANDSHAKE_FAILURE, "tls: client did not offer a supported native TLS 1.2 ECDHE curve")
 end
 
-function _tls12_set_client_hello!(state::_TLS12ServerHandshakeState, raw::Vector{UInt8})::Nothing
-    parsed = _unmarshal_handshake_message_or_fail(raw, nothing, TLS1_2_VERSION)
+function _tls12_set_client_hello!(state::_TLS12ServerHandshakeState, parsed::_HandshakeMessage)::Nothing
     parsed isa _ClientHelloMsg ||
         _tls_fail(_TLS_ALERT_UNEXPECTED_MESSAGE, "tls12 server handshake expected ClientHello")
     client_hello = parsed::_ClientHelloMsg
@@ -346,7 +345,8 @@ end
 
 function _tls12_read_client_hello!(state::_TLS12ServerHandshakeState, io::_TLS12HandshakeRecordIO)::Vector{UInt8}
     raw = _read_handshake_bytes!(io)
-    _tls12_set_client_hello!(state, raw)
+    parsed = _unmarshal_handshake_message_or_fail(raw, nothing, TLS1_2_VERSION)
+    _tls12_set_client_hello!(state, parsed)
     return raw
 end
 

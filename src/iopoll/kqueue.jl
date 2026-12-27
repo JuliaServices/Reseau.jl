@@ -148,6 +148,7 @@ function _backend_open_fd!(
     backend = state.backend_state
     backend isa KqueueBackendState || return Int32(Base.Libc.ENOSYS)
     kqueue = backend::KqueueBackendState
+    fd < 0 && return Int32(Base.Libc.EBADF)
     changes = Kevent[]
     udata = Ptr{Cvoid}(UInt(token))
     if _mode_has_read(mode)
@@ -167,7 +168,20 @@ function _backend_open_fd!(
             C_NULL::Ptr{Timespec},
         )::Cint
     end
-    n == -1 && return Int32(Base.Libc.errno())
+    if n == -1
+        err = Int32(Base.Libc.errno())
+        # With no event list, kevent stops at the first error. If the write
+        # filter failed, the preceding read filter can still be installed.
+        if length(changes) == 2
+            undo = Ref(_make_kevent(UInt(fd), EVFILT_READ, EV_DELETE, UInt32(0), 0, C_NULL))
+            while true
+                rc = @ccall kevent(kqueue.kq::Cint, undo::Ref{Kevent}, 1::Cint,
+                    C_NULL::Ptr{Kevent}, 0::Cint, C_NULL::Ptr{Timespec})::Cint
+                rc == -1 && Base.Libc.errno() == Base.Libc.EINTR || break
+            end
+        end
+        return err
+    end
     return Int32(0)
 end
 

@@ -300,7 +300,9 @@ function run_tls_trim_sample()::Nothing
     _run_tls_forged_record_trim!()
     _run_combined_ca_trim!(TL.TLS1_2_VERSION)
     _run_combined_ca_trim!(TL.TLS1_3_VERSION)
-    _run_tls_roundtrip!(_TLS_MIXED_SERVER_CONFIG, _tls_client_config(), "TLSv1.3", true)
+    tls13_client = _tls_client_config()
+    _run_tls_roundtrip!(_TLS_MIXED_SERVER_CONFIG, tls13_client, "TLSv1.3", true, false, true, false)
+    _run_tls_roundtrip!(_TLS_MIXED_SERVER_CONFIG, tls13_client, "TLSv1.3", true, true, true, true)
     _run_tls_roundtrip!(_TLS_EXACT_TLS12_SERVER_CONFIG, _tls_client_config(), "TLSv1.2", false)
     _run_tls_roundtrip!(_TLS_MIXED_SERVER_CONFIG, _tls_client_config(max_version = TL.TLS1_2_VERSION), "TLSv1.2", false)
     _run_tls_roundtrip!(

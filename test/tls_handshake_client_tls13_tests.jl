@@ -448,7 +448,18 @@ end
             server_secret = x25519_result.secret
             client_secret = TLHC._tls13_x25519_shared_secret(client_pkey, x25519_result.share_data)
             @test x25519_result.group == TLHC._TLS_GROUP_X25519
+            @test length(client_share) == length(x25519_result.share_data) == 32
+            @test length(client_secret) == length(server_secret) == 32
             @test client_secret == x25519_result.secret
+            padded = zeros(UInt8, 64)
+            padded[1:2:end] = x25519_result.share_data
+            from_view = TLHC._tls13_x25519_shared_secret(client_pkey, view(padded, 1:2:64))
+            try
+                @test from_view == client_secret
+            finally
+                TLHC._securezero!(from_view)
+            end
+            @test_throws ArgumentError TLHC._tls13_x25519_shared_secret(client_pkey, view(padded, 1:31))
 
             for peer_point in (
                 zeros(UInt8, 32),

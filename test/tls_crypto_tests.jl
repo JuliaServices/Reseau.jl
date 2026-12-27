@@ -93,6 +93,25 @@ const _TLS13_EMPTY_PSK_EARLY_SECRET_SHA256 =
     _tls_hexbytes("33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a")
 
 @testset "TLS crypto phase 0" begin
+    @testset "HKDF agrees with SHA HMAC across block boundaries" begin
+        for (kind, mac, size) in ((TLC._HASH_SHA256, SHA.hmac_sha256, 32),
+                                  (TLC._HASH_SHA384, SHA.hmac_sha384, 48))
+            for key_len in (0, size, 159)
+                key = fill(0x4a, key_len)
+                info = UInt8[1, 3, 5]
+                first = mac(key, vcat(info, 0x01))
+                second = mac(key, vcat(first, info, 0x02))
+                expected = vcat(first, second)
+                for n in (0, 1, 12, size - 1, size, size + 1, 2size)
+                    @test TLC._hkdf_expand(kind, view(key, :), view(info, :), n) == expected[1:n]
+                end
+                @test key == fill(0x4a, key_len)
+                @test info == UInt8[1, 3, 5]
+            end
+            @test_throws ArgumentError TLC._hkdf_expand(kind, UInt8[], UInt8[], 255size + 1)
+        end
+    end
+
     @testset "transcript hashing matches chunked updates" begin
         chunk1 = UInt8[0x61, 0x62]
         chunk2_source = UInt8[0x00, 0x64, 0x65]
@@ -115,6 +134,23 @@ const _TLS13_EMPTY_PSK_EARLY_SECRET_SHA256 =
         TLC._transcript_update!(transcript384, @view(expected384[4:6]))
         @test TLC._transcript_digest(transcript384) == SHA.sha384(expected384)
         @test TLC._transcript_buffered_bytes(transcript384) === nothing
+    end
+
+    @testset "TLS 1.3 traffic secrets share only an unchanged transcript" begin
+        for kind in (TLC._HASH_SHA256, TLC._HASH_SHA384)
+            transcript = TLC._new_tls13_handshake_transcript(kind)
+            key = fill(0x23, TLC._hash_len(kind))
+            TLC._transcript_update!(transcript, UInt8[1, 2])
+            snapshot = TLC._transcript_digest(transcript)
+            TLC._discard_transcript_buffer!(transcript)
+            for label in ("c hs traffic", "s hs traffic", "c ap traffic", "s ap traffic", "exp master")
+                @test TLC._tls13_derive_secret(kind, key, label, snapshot) ==
+                      TLC._tls13_derive_secret(kind, key, label, transcript)
+            end
+            TLC._transcript_update!(transcript, UInt8[3])
+            @test snapshot != TLC._transcript_digest(transcript)
+            @test TLC._transcript_buffered_bytes(transcript) === nothing
+        end
     end
 
     @testset "TLS 1.2 SHA-256 PRF and key schedule" begin

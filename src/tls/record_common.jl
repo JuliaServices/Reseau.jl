@@ -119,7 +119,7 @@ end
 # Used only before a record cipher is installed or for compatibility records
 # like TLS 1.2 ChangeCipherSpec. Once handshake/application keys are live, the
 # version-specific record files own framing and AEAD processing.
-function _tls_write_tls_plaintext!(tcp::TCP.Conn, content_type::UInt8, payload::AbstractVector{UInt8}, record_version::UInt16 = _TLS_LEGACY_RECORD_VERSION)::Nothing
+function _tls_write_tls_plaintext!(tcp, content_type::UInt8, payload::AbstractVector{UInt8}, record_version::UInt16 = _TLS_LEGACY_RECORD_VERSION)::Nothing
     header = UInt8[
         content_type,
         UInt8(record_version >> 8),

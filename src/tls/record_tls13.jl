@@ -110,15 +110,50 @@ _TLS13NativeClientState() = _TLS13NativeClientState(
     false,
 )
 
-"""
-    _TLS13HandshakeRecordIO
-
-Thin adapter that exposes TLS 1.3 handshake read/write operations in terms of
-the underlying TCP stream plus the connection's TLS 1.3 native record state.
-"""
-mutable struct _TLS13HandshakeRecordIO
+# Buffer wire bytes, not handshake messages. Record framing, sealing and
+# sequence numbers belong to the record layer even when a write is deferred.
+struct _TLS13ServerFlight
     tcp::TCP.Conn
+    bytes::Vector{UInt8}
+end
+
+function _flush_server_flight!(flight::_TLS13ServerFlight)::Nothing
+    isempty(flight.bytes) && return nothing
+    try
+        _tls_write_transport!(flight.tcp, flight.bytes)
+    finally
+        # A failed write may have sent a prefix. Never retry it on unwind.
+        empty!(flight.bytes)
+    end
+    return nothing
+end
+
+function _tls_write_transport!(flight::_TLS13ServerFlight, payload::AbstractVector{UInt8})::Nothing
+    append!(flight.bytes, payload)
+    # Bound buffering even when a certificate chain spans many records.
+    length(flight.bytes) >= _TLS13_MAX_PLAINTEXT && _flush_server_flight!(flight)
+    return nothing
+end
+
+struct _TLS13HandshakeRecordIO{T<:Union{TCP.Conn, _TLS13ServerFlight}}
+    tcp::T
     state::_TLS13NativeClientState
+end
+
+function _with_server_flight(f::F, io::_TLS13HandshakeRecordIO{TCP.Conn}) where {F}
+    flight = _TLS13ServerFlight(io.tcp, sizehint!(UInt8[], 2048))
+    try
+        f(_TLS13HandshakeRecordIO(flight, io.state))
+    catch err
+        # A local fatal alert uses the next record sequence number. Flush its
+        # predecessors first, but never start another write on cancellation.
+        if err isa ArgumentError || (err isa _TLSAlertError && !err.from_peer)
+            _flush_server_flight!(flight)
+        end
+        rethrow()
+    end
+    _flush_server_flight!(flight)
+    return nothing
 end
 
 @inline function _tls_set_negotiated_record_version!(io::_TLS13HandshakeRecordIO, version::UInt16)::Nothing
@@ -259,7 +294,7 @@ end
 # After that they always produce application-data outer records that carry an
 # encrypted inner content type, mirroring Go's TLS 1.3 record layer.
 function _tls13_write_record!(
-    tcp::TCP.Conn,
+    tcp::Union{TCP.Conn, _TLS13ServerFlight},
     state::_TLS13NativeClientState,
     inner_type::UInt8,
     payload_ptr::Ptr{UInt8},
@@ -320,7 +355,7 @@ function _tls13_write_record!(
 end
 
 function _tls13_write_record!(
-    tcp::TCP.Conn,
+    tcp::Union{TCP.Conn, _TLS13ServerFlight},
     state::_TLS13NativeClientState,
     inner_type::UInt8,
     payload::AbstractVector{UInt8},
