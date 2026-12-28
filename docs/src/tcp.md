@@ -58,6 +58,30 @@ Those knobs feed the resolver layer described in [Name Resolution](@ref name-res
 the actual socket lifecycle still lands in the same `TCP.Conn` and
 `TCP.Listener` types.
 
+### Event-Loop `accept(callback, listener)`
+
+For servers handling many small requests or many idle connections, pass a
+callback directly to `TCP.accept` (or `TLS.accept`):
+
+```julia
+listener = TCP.listen("tcp", "127.0.0.1:8080")
+TCP.accept(listener) do conn, buf
+    n = TCP.tryread!(conn, buf)
+    n === nothing && return          # no bytes ready right now
+    n == 0 && return close(conn)     # peer closed write side
+    write(conn, view(buf, 1:n))
+end
+```
+
+`accept(callback, listener)` runs one event loop per thread (using epoll on
+Linux and kqueue on macOS/FreeBSD; Windows uses a task per connection with the
+same rules) and blocks until `close(listener)` is called. Pass `setup = conn -> state`
+to attach per-connection state (`callback(conn, state, buf)`), `threadpool` to
+select `:default` or `:interactive`, and `drain_timeout` to let active
+connections finish after `close(listener)` (checking `!isopen(listener)` inside
+the callback). Callbacks are ordinary Julia code and may block on `read`,
+`write`, or other I/O without stalling other connections.
+
 ## Stream I/O and Lifecycle
 
 `TCP.Conn` follows Julia's standard stream conventions for `read!`, `write`,

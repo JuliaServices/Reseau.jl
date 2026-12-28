@@ -150,9 +150,12 @@ change must keep these guarantees:
 - Longer term, Reseau needs a supported way to integrate its event loop with
   Julia's task ownership: a public park/wake/cancel protocol for external
   waitables, based on Base's private `park.jl`, plus a batch-ready operation.
-  Don't manage Julia's private task-ownership fields from Reseau. The Julia
-  1.14 cancellation design is `docs/design/cancellation.md` on the
-  `cancellation-design` branch.
+  Don't manage Julia's private task-ownership fields from Reseau, except in
+  `src/5_event_loops.jl` where runner task-local storage isolation
+  (`task.storage`), same-thread standby pinning (`jl_set_task_tid`), and
+  threadpool placement (`_spawn_set_thrpool`) are isolated behind the event-loop
+  engine until a public Julia API exists. The Julia 1.14 cancellation design is
+  `docs/design/cancellation.md` on the `cancellation-design` branch.
 - Known boundary race: if a notifier that owes `schedule(task)` races an
   external `schedule(task, InterruptException(); error = true)`, the finished
   task can stay queued, and Julia warns about an inconsistent workqueue.

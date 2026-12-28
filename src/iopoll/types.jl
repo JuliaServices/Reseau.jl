@@ -286,6 +286,67 @@ can load it without taking that lock.
 """
 abstract type _AbstractRegistration end
 
+"""
+    LoopHandle
+
+Cross-task channel for one event loop. `fd` is the loop's own epoll or kqueue
+descriptor (or `-1` on the task-per-connection engine); `wakefd` is a Linux
+eventfd or `-1`. `wake` is the task-per-connection supervisor's event (`nothing`
+on real loops). `lock` protects `tokens`, `jobs`, `closed`, and wake writes so
+that a descriptor cannot be closed and reused under a wake.
+
+`alarm` is the earliest read deadline any watched or waiting socket on this loop
+may hold. `draining` is set once the listener closes and the loop is draining.
+"""
+mutable struct LoopHandle
+    const fd::Cint
+    const wakefd::Cint
+    const threadpool::Symbol
+    const wake::Union{Nothing, Base.Event}
+    const lock::Base.Threads.SpinLock
+    const tokens::Vector{UInt64}
+    const jobs::Vector{Any}
+    @atomic pending::Bool
+    @atomic parked::Bool
+    @atomic draining::Bool
+    @atomic alarm::Int64
+    closed::Bool
+end
+
+LoopHandle(fd::Cint, wakefd::Cint, threadpool::Symbol = :default, wake::Union{Nothing, Base.Event} = nothing) =
+    LoopHandle(fd, wakefd, threadpool, wake, Base.Threads.SpinLock(), UInt64[], Any[], false, false, false, typemax(Int64), false)
+
+module WatchStatus
+Base.@enum T::UInt8 begin
+    # The loop calls the connection's callback when input arrives.
+    WATCHED = 0x00
+    # A callback that waited still has the connection. The loop leaves it alone.
+    HELD = 0x01
+    # As HELD, and input arrived meanwhile, so the loop stopped polling the socket.
+    MUTED = 0x02
+end
+end
+
+"""
+    Watch
+
+One socket's place in an event loop. `token` names the connection in events and
+messages, so one that arrives after the socket was closed cannot reach another
+connection that got the same descriptor. `jobs` counts the connection's
+unfinished deferred jobs. `reader` is where a callback waits for more input; it
+is created lazily once a callback blocks on a read and is woken directly by the
+loop.
+"""
+mutable struct Watch
+    const handle::LoopHandle
+    const token::UInt64
+    @atomic status::WatchStatus.T
+    @atomic jobs::Int
+    @atomic reader::Union{Nothing, PollWaiter}
+end
+
+Watch(handle::LoopHandle, token::UInt64) = Watch(handle, token, WatchStatus.WATCHED, 0, nothing)
+
 mutable struct PollState
     lock::ReentrantLock
     sysfd::SysFD
@@ -300,6 +361,11 @@ mutable struct PollState
     @atomic wseq::UInt64
     read_timer_index::Int
     write_timer_index::Int
+    # Set while an event loop serves this socket. The socket then registers
+    # with the shared poller only if a write (or fallback read) has to wait.
+    @atomic watch::Union{Nothing, Watch}
+    # A read observed the end of the peer's data.
+    @atomic saw_eof::Bool
     function PollState(sysfd::SysFD = INVALID_FD, token::UInt64 = UInt64(0))
         return new(
             ReentrantLock(),
@@ -315,6 +381,8 @@ mutable struct PollState
             UInt64(0),
             0,
             0,
+            nothing,
+            false,
         )
     end
 end

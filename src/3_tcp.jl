@@ -822,7 +822,12 @@ end
 Return the cached local endpoint for `conn`, if known.
 """
 function local_addr(conn::Conn)::Union{Nothing, SocketAddr}
-    return conn.fd.laddr
+    fd = conn.fd
+    # Event-loop accept leaves this syscall to the first caller that needs it.
+    if fd.laddr === nothing && (@atomic :acquire fd.pfd.pd.watch) !== nothing && isopen(conn)
+        IOPoll._with_fd_ref(_ -> _set_local_addr!(fd), fd.pfd)
+    end
+    return fd.laddr
 end
 
 """

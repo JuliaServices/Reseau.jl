@@ -87,6 +87,9 @@ Important behaviors to keep in mind:
 - [`connect`](@ref) returns a fully handshaken client connection for both concrete-address and string-address dialing.
 - [`listen`](@ref) returns a TLS listener whose accepted connections are
   lazy-handshake wrappers.
+- `TLS.accept(callback, listener; ...)` shares the event-loop overload of
+  [`TCP.accept`](@ref Reseau.TCP.accept), completing the TLS handshake (bounded
+  by `Config.handshake_timeout_ns`) before calling `setup` or `callback`.
 - [`client`](@ref) and [`server`](@ref) are the direct wrapping APIs when you
   already control the underlying `TCP.Conn`.
 - [`handshake!`](@ref) is idempotent, so eager and lazy handshake styles can coexist safely.
