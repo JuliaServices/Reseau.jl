@@ -1,10 +1,9 @@
 # Event-loop engine behind `TCP.accept(callback, listener)` and
 # `TLS.accept(callback, listener)`.
 #
-# Each loop runs on one task, polls its own epoll or kqueue descriptor, and calls
-# `callback` for connections with input. A callback that waits or computes does
-# not stall other connections: a standby task on the same thread (or a monitor
-# task for CPU-bound calls) takes over the loop while the original task finishes.
+# One task at a time polls each loop's epoll or kqueue descriptor and calls
+# `callback` for connections with input. A standby task takes over when a
+# callback waits. For CPU-bound work, the monitor needs a free thread.
 
 const _EL_POLLING = UInt64(0)
 const _EL_MAX_SPARES = 16
@@ -18,7 +17,6 @@ const _EL_QUEUE_BATCH = 256
 @inline _tcp(x::Union{Conn, Listener}) = x
 @inline _pfd(x) = _tcp(x).fd.pfd
 @inline _watch(conn) = @atomic :acquire _pfd(conn).pd.watch
-@inline _set_read_deadline!(conn::Conn, ns::Integer) = set_read_deadline!(conn, ns)
 @inline _accept_one(listener::Listener) = accept(listener)
 
 _conn_type(::Listener) = Conn
@@ -73,8 +71,7 @@ mutable struct _Slot{C, S}
     # Only the poll owner touches the ready queue.
     queued::Bool
     told::Bool
-    # True while the read deadline holds the TLS handshake timeout rather than
-    # an application deadline.
+    # Both directions share the handshake budget until setup starts.
     handshake_deadline::Bool
     state::S
     _Slot{C, S}(conn, watch) where {C, S} = new{C, S}(conn, _pfd(conn), watch, false, false, false, false, false, false)
@@ -121,7 +118,7 @@ function _turn!(f::F, setup::G, slot::_Slot, buf::Vector{UInt8}) where {F, G}
             end
         else
             _prepare!(conn)
-            slot.handshake_deadline && _set_read_deadline!(conn, 0)
+            slot.handshake_deadline && set_deadline!(_tcp(conn), 0)
             if setup !== nothing
                 slot.state = setup(conn)
             end
@@ -391,7 +388,7 @@ end
 function _add_slot!(loop::_Loop{F, G, J, JT, L, C, S}, conn::C) where {F, G, J, JT, L, C, S}
     watch = IOPoll.Watch(loop.handle, loop.next_token += 1)
     slot = _Slot{C, S}(conn, watch)
-    IOPoll._watch!(slot.pfd, watch)
+    IOPoll._watch_accepted!(slot.pfd, watch)
     loop.slots[watch.token] = slot
     return slot
 end
@@ -820,8 +817,10 @@ mutable struct _Tasks{F, G, L, C, S}
     const ctrl::_Control
     const handle::IOPoll.LoopHandle
     const pool::Symbol
-    # Protected by `ctrl.lock`.
-    const slots::Set{_Slot{C, S}}
+    # Only the accept task allocates tokens. It inserts under ctrl.lock and
+    # only the supervisor removes slots, including on external socket close.
+    next_token::UInt64
+    const slots::Dict{UInt64, _Slot{C, S}}
 end
 
 function _serve_with_tasks(
@@ -838,7 +837,7 @@ function _serve_with_tasks(
     # same waiter. There is no separate timer callback task to schedule.
     timer = IOPoll.TimerState()
     handle = IOPoll.LoopHandle(Cint(-1), Cint(-1), pool, timer.waiter)
-    tasks = _Tasks{F, G, L, C, S}(f, setup, listener, ctrl, handle, pool, Set{_Slot{C, S}}())
+    tasks = _Tasks{F, G, L, C, S}(f, setup, listener, ctrl, handle, pool, 0, Dict{UInt64, _Slot{C, S}}())
     push!(ctrl.handles, handle)
     accepting = _spawn_on_pool(() -> _accept_with_tasks(tasks), pool)
     ready === nothing || notify(ready)
@@ -877,36 +876,44 @@ end
 function _supervise(tasks::_Tasks, timer::IOPoll.TimerState)
     ctrl = tasks.ctrl
     handle = tasks.handle
-    while (@atomic ctrl.stop) == 0
-        IOPoll.pollwait!(timer.waiter)
-    end
-    # _start_connection_task! checks stop under the same lock as insertion,
-    # so this snapshot covers every socket still owned by the supervisor.
-    @atomic handle.draining = true
-    slots = @lock ctrl.lock collect(tasks.slots)
-    if Int64(time_ns()) < (@atomic ctrl.stop)
-        for slot in slots
-            if !(@atomic slot.ready)
-                close(_tcp(slot.conn))
-            else
-                IOPoll._wake_waiters!(slot.pfd.pd, IOPoll.PollMode.READ)
-            end
+    tokens = UInt64[]
+    while true
+        # A callback can stay blocked on unrelated work after its socket
+        # closes. Retire the protocol state without waiting for its task.
+        @lock handle.lock begin
+            append!(tokens, handle.tokens)
+            empty!(handle.tokens)
         end
-    end
-    while !isempty(slots)
-        filter!(slots) do slot
-            _gone(slot) || return true
-            _retire_slot!(slot)
-            return false
+        for token in tokens
+            slot = @lock ctrl.lock pop!(tasks.slots, token, nothing)
+            slot === nothing || _retire_slot!(slot)
         end
-        isempty(slots) && break
-        deadline = @atomic ctrl.stop
+        empty!(tokens)
+        # The accept task checks stop under the insertion lock. Once set,
+        # the supervisor owns the remaining slots exclusively.
+        deadline = @lock ctrl.lock @atomic ctrl.stop
+        if deadline == 0
+            IOPoll.pollwait!(timer.waiter)
+            continue
+        end
+        isempty(tasks.slots) && break
         if deadline <= Int64(time_ns())
-            for slot in slots
+            for slot in values(tasks.slots)
                 close(_tcp(slot.conn))
                 _retire_slot!(slot)
             end
+            empty!(tasks.slots)
             break
+        end
+        if !(@atomic handle.draining)
+            @atomic handle.draining = true
+            for slot in values(tasks.slots)
+                if !(@atomic slot.ready)
+                    close(_tcp(slot.conn))
+                else
+                    IOPoll._wake_waiters!(slot.pfd.pd, IOPoll.PollMode.READ)
+                end
+            end
         end
         if deadline != IOPoll.NEVER && deadline != (@atomic timer.deadline_ns)
             if !IOPoll.schedule_timer!(timer, deadline)
@@ -920,7 +927,8 @@ function _supervise(tasks::_Tasks, timer::IOPoll.TimerState)
 end
 
 function _start_connection_task!(tasks::_Tasks{F, G, L, C, S}, conn::C) where {F, G, L, C, S}
-    slot = _Slot{C, S}(conn, IOPoll.Watch(tasks.handle, UInt64(0)))
+    token = tasks.next_token += 1
+    slot = _Slot{C, S}(conn, IOPoll.Watch(tasks.handle, token))
     try
         if tasks.setup === nothing && !_client_starts(conn)
             @atomic slot.ready = true
@@ -928,7 +936,7 @@ function _start_connection_task!(tasks::_Tasks{F, G, L, C, S}, conn::C) where {F
         IOPoll._watch!(slot.pfd, slot.watch)
         accepted = @lock tasks.ctrl.lock begin
             open = isopen(tasks.listener) && (@atomic tasks.ctrl.stop) == 0
-            open && push!(tasks.slots, slot)
+            open && (tasks.slots[token] = slot)
             open
         end
         if accepted
@@ -937,7 +945,6 @@ function _start_connection_task!(tasks::_Tasks{F, G, L, C, S}, conn::C) where {F
             close(_tcp(conn))
         end
     catch
-        @lock tasks.ctrl.lock delete!(tasks.slots, slot)
         close(_tcp(conn))
         rethrow()
     end
@@ -960,9 +967,6 @@ function _run_connection(tasks::_Tasks, slot::_Slot)
         _failed(conn, err)
     finally
         close(_tcp(conn))
-        _retire_slot!(slot)
-        @lock tasks.ctrl.lock delete!(tasks.slots, slot)
-        (@atomic tasks.handle.draining) && IOPoll._notify_loop!(tasks.handle)
     end
     return nothing
 end
@@ -1074,7 +1078,8 @@ called and active connections finish (or `drain_timeout` seconds elapse).
 
 When `setup` is `nothing` (the default), `callback(conn, buf)` receives each
 connection and a reusable 16 KiB `Vector{UInt8}` buffer whose contents are
-valid until `callback` returns. When `setup` is provided, `state = setup(conn)`
+valid until `callback` returns. Leave the buffer at its original length and
+copy any bytes you need to keep. When `setup` is provided, `state = setup(conn)`
 runs once per connection (after the TLS handshake for a `TLS.Listener`), and
 `callback(conn, state, buf)` receives that state on each turn:
 
@@ -1089,17 +1094,17 @@ end
 
 Rules for callbacks:
 
-- One callback runs at a time per connection; different connections run in
-  parallel across threads.
+- One callback runs at a time per connection. Different connections can run
+  in parallel across threads.
 - A callback may run without new input (for example on a read deadline or
   during shutdown), so handle `nothing` from `tryread!`. Unread input triggers
   another callback immediately.
 - A callback may wait (`read`, `write`, `sleep`, or other I/O). Another task
   takes over the loop. CPU-bound callbacks that never yield require another
   available thread in the pool for other connections to make progress.
-- A connection is closed automatically after `callback` returns if the peer has
-  reached EOF, its read deadline was already expired and not cleared or moved,
-  or `callback` threw an error.
+- The server closes the connection when a read observes EOF, a callback
+  leaves an already expired read deadline in place, or setup or a callback
+  throws. A callback that observes EOF can finish writing before it returns.
 
 Keywords:
 

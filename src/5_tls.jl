@@ -3076,7 +3076,6 @@ end
 # Event-loop hooks for `TCP._accept` on `TLS.Listener` / `TLS.Conn`.
 @inline TCP._tcp(x::Conn) = x.tcp
 @inline TCP._tcp(x::Listener) = x.listener
-@inline TCP._set_read_deadline!(conn::Conn, ns::Integer) = set_read_deadline!(conn, ns)
 @inline TCP._accept_one(listener::Listener) = accept(listener)
 TCP._conn_type(::Listener) = Conn
 TCP._wrap(listener::Listener, conn::TCP.Conn) = server(conn, listener.config)
@@ -3090,7 +3089,9 @@ function TCP._limit_handshake!(slot::TCP._Slot{Conn})
     timeout_ns = slot.conn.config.handshake_timeout_ns
     timeout_ns > 0 || return nothing
     slot.handshake_deadline = true
-    set_read_deadline!(slot.conn, _deadline_after_ns(timeout_ns))
+    # The wait for ClientHello and the handshake share one timeout, including
+    # writes made after the client starts speaking.
+    set_deadline!(slot.conn, _deadline_after_ns(timeout_ns))
     return nothing
 end
 

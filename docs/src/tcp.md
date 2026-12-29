@@ -73,12 +73,19 @@ TCP.accept(listener) do conn, buf
 end
 ```
 
-`accept(callback, listener)` runs one event loop per thread, using
-epoll on Linux and kqueue on macOS and FreeBSD. Windows uses one task per
-connection. Select the thread pool with `threadpool = :default` or
-`threadpool = :interactive`. A callback may wait on I/O. Keep data needed
-between turns in per-connection state with `setup = conn -> state` and
-`callback(conn, state, buf)`. The loop reuses `buf` after the callback returns.
+Linux uses epoll and macOS and FreeBSD use kqueue, with one event loop per
+thread in the selected pool. Windows uses one task per connection. The
+default pool is `:default`. Pass `threadpool = :interactive` to use interactive
+threads when available.
+
+Callbacks can wait on I/O. Only one callback runs at a time for each
+connection. To keep state between calls, pass `setup = conn -> state` and
+define `callback(conn, state, buf)`. Copy any bytes you need to keep. The
+server reuses the buffer as soon as the callback returns.
+
+Unread input triggers another call. A read deadline or shutdown can also
+trigger a call without any new input. Handle `nothing` from `tryread!` and
+clear or move an expired deadline to keep the connection open.
 
 `accept` blocks until you close the listener and draining finishes. By default
 the server closes all connections immediately. With a positive `drain_timeout`

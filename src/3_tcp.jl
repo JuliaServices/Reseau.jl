@@ -819,7 +819,8 @@ end
 """
     local_addr(conn) -> Union{Nothing, SocketAddr}
 
-Return the cached local endpoint for `conn`, if known.
+Return the local endpoint for `conn`, if known. Connections accepted by an
+event loop look it up on the first call while the socket is open.
 """
 function local_addr(conn::Conn)::Union{Nothing, SocketAddr}
     fd = conn.fd

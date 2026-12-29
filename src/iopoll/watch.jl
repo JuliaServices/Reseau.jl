@@ -196,11 +196,9 @@ Ask a loop to look at one connection: it was closed, or it has input that the
 loop's poll cannot report.
 """
 function _notify_loop!(handle::LoopHandle, token::UInt64)
-    if handle.fd != -1
-        @lock handle.lock begin
-            handle.closed && return nothing
-            push!(handle.tokens, token)
-        end
+    @lock handle.lock begin
+        handle.closed && return nothing
+        push!(handle.tokens, token)
     end
     return _notify_loop!(handle)
 end
@@ -243,9 +241,22 @@ function _forget_registration!(pd::PollState)
     return nothing
 end
 
-"""
-Put `fd` under an event loop's care. It keeps its deadlines.
-"""
+@inline function _publish_watch!(pd::PollState, sysfd::SysFD, watch::Watch)
+    pd.sysfd = sysfd
+    @atomic :release pd.watch = watch
+    @atomic :release pd.pollable = true
+    return nothing
+end
+
+# The poll owner alone holds this newly accepted socket. It has never been
+# registered, and neither the socket nor the set can close until publication.
+function _watch_accepted!(fd::FD, watch::Watch)
+    _set_add!(watch.handle.fd, fd.sysfd, watch.token)
+    return _publish_watch!(fd.pd, fd.sysfd, watch)
+end
+
+# Listeners and task-backed sockets already have a shared registration.
+# A listener can be closed by its caller while the loop takes ownership.
 function _watch!(fd::FD, watch::Watch)
     pd = fd.pd
     handle = watch.handle
@@ -258,9 +269,7 @@ function _watch!(fd::FD, watch::Watch)
             # registration. A failed add leaves the listener usable.
             _enter_set!(watch, sysfd) || throw(NetClosingError())
             handle.fd == -1 || _forget_registration!(pd)
-            pd.sysfd = sysfd
-            @atomic :release pd.watch = watch
-            @atomic :release pd.pollable = true
+            _publish_watch!(pd, sysfd, watch)
         finally
             unlock(pd.lock)
         end
@@ -268,9 +277,8 @@ function _watch!(fd::FD, watch::Watch)
     return nothing
 end
 
-# A socket enters or leaves its loop's set only with its `PollState` locked, and
-# only while it still has this watch. So an operation that comes late cannot undo
-# what a newer one did. Both return false if there is nothing to do.
+# After publication, changing a socket's membership requires its PollState lock
+# and a matching watch. A late operation cannot undo a newer one.
 function _enter_set!(watch::Watch, sysfd::SysFD)::Bool
     handle = watch.handle
     handle.fd == -1 && return true
