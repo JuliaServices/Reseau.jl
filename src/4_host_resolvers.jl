@@ -17,7 +17,7 @@ resolution logic remains factored into its own file.
 """
 module HostResolvers
 
-using ..Reseau: @gcsafe_ccall, @gcsafe_win32_ccall, @win32_cconv
+using ..Reseau: @gcsafe_ccall, @gcsafe_win32_ccall, @win32_cconv, _new_task
 using ..Reseau.SocketOps
 using ..Reseau.IOPoll
 
@@ -2028,13 +2028,8 @@ end
     return IOPoll._saturating_add_ns(Int64(time_ns()), _effective_fallback_delay_ns(d))
 end
 
-# The scheduler invokes task bodies dynamically. Retain their call methods in
-# trimmed executables by giving them a static, non-inlined call edge.
-const _TRIM_TASK_CALL_EDGE = Ref(false)
-
 function _spawn_task_body(body::F)::Task where {F}
-    _TRIM_TASK_CALL_EDGE[] && body()
-    task = Task(body)
+    task = _new_task(body)
     schedule(task)
     return task
 end

@@ -7,13 +7,14 @@
 # task for CPU-bound calls) takes over the loop while the original task finishes.
 module EventLoops
 
+using ..Reseau: _new_task
 using ..Reseau.IOPoll
 using ..Reseau.IOPoll: LoopHandle, Watch, WatchStatus, SetEvent, NEVER, WAKE_TOKEN, LISTEN_TOKEN
 using ..Reseau.SocketOps
 using ..Reseau.TCP
 using ..Reseau.TLS
 
-const POLLING = 0
+const POLLING = UInt64(0)
 const MAX_SPARES = 16
 const SCRATCH_BYTES = 16 * 1024
 const ACCEPT_BATCH = 16
@@ -59,7 +60,7 @@ function _resolve_threadpool(threadpool::Symbol)::Symbol
 end
 
 function _spawn_on_pool(f::F, pool::Symbol)::Task where {F}
-    t = Task(f)
+    t = _new_task(f)
     t.sticky = false
     Base.Threads._spawn_set_thrpool(t, pool)
     schedule(t)
@@ -79,26 +80,41 @@ function _deadline_from_timeout_ns(timeout_ns::Int64)::Int64
     return timeout_ns >= NEVER - now ? NEVER : now + timeout_ns
 end
 
-# One connection owned by a loop, with its optional `setup` state. Only the
-# task currently running this connection's turn touches `ready` and `state`.
+# Publishing ready makes setup state visible to the shutdown task. Only one
+# runner at a time may call the application on a slot.
 mutable struct Slot{C, S}
     const conn::C
     const pfd::IOPoll.FD
     const watch::Watch
-    ready::Bool
+    @atomic ready::Bool
+    @atomic retired::Bool
+    @atomic revisit::Bool
+    # Only the poll owner touches the ready queue.
+    queued::Bool
+    told::Bool
     # True while the read deadline holds the TLS handshake timeout rather than
     # an application deadline.
     handshake_deadline::Bool
     state::S
-    Slot{C, S}(conn, watch) where {C, S} = new{C, S}(conn, _pfd(conn), watch, false, false)
+    Slot{C, S}(conn, watch) where {C, S} = new{C, S}(conn, _pfd(conn), watch, false, false, false, false, false, false)
 end
 
 # Closed or no longer owned by this loop.
-_gone(slot::Slot) = (@atomic :acquire slot.pfd.pd.watch) !== slot.watch || !isopen(slot.conn)
+_gone(slot::Slot) = (@atomic :acquire slot.pfd.pd.watch) !== slot.watch || !isopen(_tcp(slot.conn))
+
+# Internal protocol cleanup also runs when the socket closes outside a turn.
+# A setup racing teardown checks for close after publishing its state.
+_retire!(state) = nothing
+function _retire_slot!(slot::Slot{C,S}) where {C,S}
+    S === Nothing && return nothing
+    (@atomic slot.ready) || return nothing
+    (@atomicswap slot.retired = true) || _retire!(slot.state)
+    return nothing
+end
 
 # Internal typed work item for multiplexed protocols (such as HTTP/2) that need
 # to run per-stream work on the loop without holding the connection slot.
-struct _PendingJob{JT}
+struct _PendingJob{JT} <: IOPoll._LoopJob
     job::JT
     conn::AnyConn
     watch::Watch
@@ -107,14 +123,16 @@ end
 # Run one turn for a connection on either engine. When `setup !== nothing`,
 # the first turn runs `_prepare!` + `setup` and subsequent turns call `f(conn, state, buf)`.
 # When `setup === nothing`, plain TCP starts ready and TLS runs `_prepare!` first,
-# then subsequent turns call `f(conn, buf)`.
+# then subsequent turns call `f(conn, buf)`. Return whether the connection
+# reached EOF or left a previously expired deadline in place.
 function _turn!(f::F, setup::G, slot::Slot, buf::Vector{UInt8}) where {F, G}
     conn = slot.conn
     # Snapshot whether the deadline was already expired when the turn began. A
     # deadline that expires mid-turn triggers a fresh turn.
     expired = _expired(conn)
     try
-        if slot.ready
+        if @atomic :acquire slot.ready
+            slot.told |= @atomic slot.watch.handle.draining
             if setup === nothing
                 f(conn, buf)
             else
@@ -126,15 +144,17 @@ function _turn!(f::F, setup::G, slot::Slot, buf::Vector{UInt8}) where {F, G}
             if setup !== nothing
                 slot.state = setup(conn)
             end
-            slot.ready = true
+            @atomic slot.ready = true
+            _gone(slot) && _retire_slot!(slot)
         end
         # Wait for deferred jobs before closing on EOF or expired deadline.
         done = _saw_eof(conn) || (expired && _expired(conn))
         done && (@atomic slot.watch.jobs) == 0 && !_gone(slot) && close(conn)
+        return done
     catch err
         _failed(conn, err)
+        return true
     end
-    return nothing
 end
 
 # Peer disconnects and transport timeouts are normal network outcomes.
@@ -153,7 +173,7 @@ end
 
 function _run_job(onjob::J, item::_PendingJob{JT}) where {J, JT}
     try
-        onjob(item.job)
+        isopen(_tcp(item.conn)) && onjob(item.job)
     catch err
         _failed(item.conn, err)
     finally
@@ -166,6 +186,12 @@ end
 
 function _look_again(conn, watch::Watch)
     _saw_eof(conn) || _expired(conn) || (@atomic watch.handle.draining) || return nothing
+    return _request_turn!(conn, watch)
+end
+
+# Multiplexed protocols may have more buffered input than fits in one turn.
+function _request_turn!(conn, watch=_watch(conn))
+    watch === nothing && return nothing
     if watch.handle.fd == -1
         IOPoll._wake_waiters!(_pfd(conn).pd, IOPoll.PollMode.READ)
     else
@@ -178,11 +204,13 @@ end
 @inline function _with_clean_storage(work::F) where {F}
     task = current_task()
     storage = task.storage
+    sticky = task.sticky
     task.storage = nothing
     try
         return work()
     finally
         task.storage = storage
+        task.sticky = sticky
     end
 end
 
@@ -238,13 +266,14 @@ mutable struct Loop{F, G, J, JT, L, C, S}
     draining::Bool
     # Positive number publishes `current` and `owner`. Exactly one of the owner,
     # standby, or monitor can swap it back to POLLING.
-    @atomic unit::Int
-    units::Int
+    @atomic unit::UInt64
+    units::UInt64
     current::Union{Nothing, Slot{C, S}}
     owner::Union{Nothing, Runner}
     # Only the runner named here may claim the loop on a yield.
     @atomic standby::Union{Nothing, Runner}
-    const runners::Vector{Runner}
+    # Protected by ctrl.lock. Only creation and exit change membership.
+    const runners::Set{Runner}
     # Per-thread standby pools, accessed only on the owning thread without yielding.
     const spares::Vector{Vector{Runner}}
     @atomic done::Bool
@@ -264,7 +293,7 @@ function Loop(f::F, setup::G, onjob::J, ::Type{JT}, listener::L, ctrl::_Control,
             f, setup, onjob, listener, ctrl, handle, doorbell,
             Dict{UInt64, Slot{C, S}}(), Vector{SetEvent}(undef, POLL_BATCH), 0, 0,
             Slot{C, S}[], _PendingJob{JT}[], UInt64[], LISTEN_TOKEN, 0, 0, false,
-            POLLING, 0, nothing, nothing, nothing, Runner[],
+            POLLING, 0, nothing, nothing, nothing, Set{Runner}(),
             [Runner[] for _ in 1:Threads.maxthreadid()], false,
         )
     catch
@@ -285,7 +314,9 @@ end
     @atomic :release loop.unit = number
     _with_clean_storage(work)
     _, mine = @atomicreplace loop.unit number => POLLING
-    if !mine
+    if mine
+        loop.current = nothing
+    else
         # Wait until the new owner finishes marking `slot` as HELD.
         wait(me.wake)
         @atomic me.detached = false
@@ -293,11 +324,12 @@ end
     return mine
 end
 
-function _take_loop!(loop::Loop, number::Int)::Bool
+function _take_loop!(loop::Loop, number::UInt64)::Bool
     _, won = @atomicreplace loop.unit number => POLLING
     won || return false
     old = loop.owner::Runner
     slot = loop.current
+    loop.current = nothing
     @atomic old.detached = true
     @atomic loop.standby = nothing
     slot === nothing || (@atomic slot.watch.status = WatchStatus.HELD)
@@ -305,9 +337,15 @@ function _take_loop!(loop::Loop, number::Int)::Bool
     return true
 end
 
+function _remove_slot!(loop::Loop, slot::Slot)
+    delete!(loop.slots, slot.watch.token)
+    _retire_slot!(slot)
+    return nothing
+end
+
 function _serve_slot!(loop::Loop, me::Runner, slot::Slot)::Bool
     if _gone(slot)
-        delete!(loop.slots, slot.watch.token)
+        _remove_slot!(loop, slot)
         return true
     end
     if (@atomic slot.watch.status) != WatchStatus.WATCHED
@@ -322,16 +360,24 @@ function _serve_slot!(loop::Loop, me::Runner, slot::Slot)::Bool
     return false
 end
 
+# A buffered TLS record, a protocol continuation and a deadline can all
+# request the same turn. Keep at most one pending turn per connection.
+function _queue_turn!(loop::Loop, slot::Slot)
+    slot.queued && return nothing
+    slot.queued = true
+    push!(loop.again, slot)
+    return nothing
+end
+
 function _settle!(loop::Loop, slot::Slot)
     if _gone(slot)
-        delete!(loop.slots, slot.watch.token)
+        _remove_slot!(loop, slot)
     elseif _saw_eof(slot.conn)
         # Only unfinished deferred jobs keep the connection open; stop polling
         # so EOF does not spin the loop.
         IOPoll._with_watched(fd -> IOPoll._leave_set!(slot.watch, fd), slot.pfd, slot.watch)
     else
-        IOPoll._stop_waiting_to_read!(slot.pfd.pd)
-        _has_input(slot.conn) && push!(loop.again, slot)
+        _has_input(slot.conn) && _queue_turn!(loop, slot)
     end
     return nothing
 end
@@ -345,12 +391,15 @@ function _rejoin!(slot::Slot)
         IOPoll._notify_loop!(handle, watch.token)
         return nothing
     end
-    IOPoll._stop_waiting_to_read!(pd)
     look = _has_input(slot.conn) || _saw_eof(slot.conn)
-    deadline = @atomic pd.rd_ns
+    told = slot.told
     IOPoll._unhold!(slot.pfd, watch)
+    # A sweep can skip a held slot. Recheck after publishing WATCHED so an
+    # intervening deadline change cannot disappear with the previous alarm.
+    deadline = @atomic pd.rd_ns
     deadline == 0 || IOPoll._note_deadline!(handle, deadline)
-    (look || (@atomic handle.draining)) && IOPoll._notify_loop!(handle, watch.token)
+    revisit = @atomicswap slot.revisit = false
+    (look || revisit || (!told && (@atomic handle.draining))) && IOPoll._notify_loop!(handle, watch.token)
     return nothing
 end
 
@@ -376,12 +425,16 @@ function _accept_ready!(loop::Loop)
     try
         IOPoll._with_fd_ref(listener.fd.pfd) do listening
             for _ in 1:ACCEPT_BATCH
-                (@atomic :acquire loop.ctrl.stop) == 0 || break
+                isopen(listener) && (@atomic :acquire loop.ctrl.stop) == 0 || break
                 sysfd, peer, errno = SocketOps.try_accept_socket(listening)
                 if !IOPoll._is_valid_fd(sysfd)
                     errno == Int32(Base.Libc.EAGAIN) && break
                     TCP._is_accept_retry_errno(errno) && continue
                     throw(SystemError("accept", Int(errno)))
+                end
+                if !isopen(listener) || (@atomic loop.ctrl.stop) != 0
+                    SocketOps.close_socket_nothrow(sysfd)
+                    break
                 end
                 parent = listener.fd
                 fd = TCP._new_netfd(sysfd; family = parent.family, sotype = parent.sotype, net = parent.net, is_connected = true)
@@ -392,9 +445,9 @@ function _accept_ready!(loop::Loop)
                     if _client_starts(slot.conn)
                         _limit_handshake!(slot)
                     elseif loop.setup === nothing
-                        slot.ready = true
+                        @atomic slot.ready = true
                     else
-                        push!(loop.again, slot)
+                        _queue_turn!(loop, slot)
                     end
                 catch
                     close(fd)
@@ -448,7 +501,17 @@ function _take_messages!(loop::Loop{F, G, J, JT}) where {F, G, J, JT}
         end
         slot = get(loop.slots, token, nothing)
         slot === nothing && continue
-        _gone(slot) ? delete!(loop.slots, token) : push!(loop.again, slot)
+        if _gone(slot)
+            _remove_slot!(loop, slot)
+        elseif (@atomic slot.watch.status) == WatchStatus.WATCHED
+            _queue_turn!(loop, slot)
+        else
+            # Pair with _rejoin!: if it already returned, queue the turn here.
+            @atomic slot.revisit = true
+            if (@atomic slot.watch.status) == WatchStatus.WATCHED && (@atomicswap slot.revisit = false)
+                _queue_turn!(loop, slot)
+            end
+        end
     end
     empty!(tokens)
     return nothing
@@ -457,13 +520,20 @@ end
 function _serve_queues!(loop::Loop, me::Runner)::Bool
     for _ in 1:QUEUE_BATCH
         (@atomic loop.handle.pending) && _take_messages!(loop)
-        if !isempty(loop.again)
-            _serve_slot!(loop, me, popfirst!(loop.again)) || return false
-        elseif loop.onjob !== nothing && !isempty(loop.jobs)
+        stop = @atomic :acquire loop.ctrl.stop
+        stop != 0 && Int64(time_ns()) >= stop && return true
+        # A TLS connection with more buffered records can requeue itself on
+        # every turn. Give multiplexed streams a chance to run between turns.
+        if loop.onjob !== nothing && !isempty(loop.jobs)
             item = popfirst!(loop.jobs)
             _unit!(() -> _run_job(loop.onjob, item), loop, me, nothing) || return false
-        else
+        elseif isempty(loop.again)
             return true
+        end
+        if !isempty(loop.again)
+            slot = popfirst!(loop.again)
+            slot.queued = false
+            _serve_slot!(loop, me, slot) || return false
         end
     end
     return true
@@ -489,7 +559,7 @@ function _sweep!(loop::Loop, now::Int64)
         if deadline > now
             @atomic alarm.alarm min deadline
         elseif IOPoll._expire_read!(pd, now)
-            held ? IOPoll._wake_loop_reader!(slot.watch, IOPoll.PollWakeReason.CANCELED) : push!(loop.again, slot)
+            held ? IOPoll._wake_loop_reader!(slot.watch, IOPoll.PollWakeReason.CANCELED) : _queue_turn!(loop, slot)
         end
     end
     return nothing
@@ -500,13 +570,13 @@ function _start_draining!(loop::Loop)
     @atomic loop.handle.draining = true
     _watch_listener!(loop, false)
     for slot in values(loop.slots)
-        # Held connections observe draining when their callback returns.
-        (@atomic slot.watch.status) == WatchStatus.WATCHED || continue
-        if !slot.ready
+        # A partial TLS handshake can already be held in a blocking read.
+        # It has no application state to drain.
+        if !(@atomic slot.ready)
             close(_tcp(slot.conn))
-            delete!(loop.slots, slot.watch.token)
-        else
-            push!(loop.again, slot)
+            _remove_slot!(loop, slot)
+        elseif (@atomic slot.watch.status) == WatchStatus.WATCHED
+            _queue_turn!(loop, slot)
         end
     end
     return nothing
@@ -515,6 +585,8 @@ end
 function _park!(loop::Loop)
     handle = loop.handle
     doorbell = loop.doorbell
+    # The notifier publishes pending (or an earlier alarm) before loading
+    # parked. Keep both sides sequentially consistent to avoid a missed wake.
     @atomic handle.parked = true
     if (@atomic handle.pending)
         @atomic handle.parked = false
@@ -545,6 +617,8 @@ function _run_loop!(loop::Loop, me::Runner)::Bool
     rounds = 0
     while true
         while loop.next < loop.ready
+            stop = @atomic :acquire loop.ctrl.stop
+            stop != 0 && Int64(time_ns()) >= stop && return true
             loop.next += 1
             token = IOPoll._set_token(loop.events[loop.next])
             if token == WAKE_TOKEN
@@ -553,7 +627,7 @@ function _run_loop!(loop::Loop, me::Runner)::Bool
                 _accept_ready!(loop)
             else
                 slot = get(loop.slots, token, nothing)
-                slot === nothing && continue
+                (slot === nothing || slot.queued) && continue
                 _serve_slot!(loop, me, slot) || return false
             end
         end
@@ -584,7 +658,10 @@ function _run_runner(loop::Loop, me::Runner)
         rethrow()
     finally
         if finished
-            @atomic :release loop.done = true
+            # Freeze the runner set before teardown iterates it.
+            @lock loop.ctrl.lock begin
+                @atomic :release loop.done = true
+            end
             notify(loop.ctrl.wake)
         end
     end
@@ -592,15 +669,24 @@ function _run_runner(loop::Loop, me::Runner)
 end
 
 function _track!(loop::Loop, me::Runner)
-    runners = loop.runners
-    length(runners) >= MAX_SPARES && filter!(r -> !istaskdone(r.task), runners)
-    push!(runners, me)
+    @lock loop.ctrl.lock push!(loop.runners, me)
+    return nothing
+end
+
+function _untrack!(loop::Loop, me::Runner)
+    # Once done is published, teardown owns the set and joins its runners.
+    @lock loop.ctrl.lock begin
+        (@atomic loop.done) || delete!(loop.runners, me)
+    end
     return nothing
 end
 
 function _start_runner!(loop::Loop)
     me = Runner()
-    me.task = @task _run_runner(loop, me)
+    me.task = _new_task() do
+        _run_runner(loop, me)
+        _untrack!(loop, me)
+    end
     me.task.sticky = false
     Base.Threads._spawn_set_thrpool(me.task, loop.handle.threadpool)
     _track!(loop, me)
@@ -619,7 +705,7 @@ function _stand_by(loop::Loop, me::Runner)
             me.tid = Threads.threadid()
         end
         spares = loop.spares[me.tid]
-        length(spares) < MAX_SPARES || return nothing
+        length(spares) < MAX_SPARES || return _untrack!(loop, me)
         push!(spares, me)
         wait(me.wake)
     end
@@ -633,7 +719,7 @@ end
         runner = Runner()
         runner.tid = tid
         runner.task = let runner = runner
-            @task _stand_by(loop, runner)
+            _new_task(() -> _stand_by(loop, runner))
         end
         Base.Threads._spawn_set_thrpool(runner.task, loop.handle.threadpool)
         ccall(:jl_set_task_tid, Cint, (Any, Cint), runner.task, tid - 1)
@@ -648,7 +734,7 @@ end
 
 # Takes ownership of any loop whose current unit spans two consecutive ticks.
 function _monitor(loops::Vector, ctrl::_Control)
-    last = zeros(Int, length(loops))
+    last = zeros(UInt64, length(loops))
     while true
         (@atomic ctrl.awake) == 0 && wait(ctrl.wake)
         IOPoll.sleep(0.002)
@@ -672,6 +758,7 @@ function _close_loop!(loop::Loop{F, G, J, JT}) where {F, G, J, JT}
     handle = loop.handle
     @lock handle.lock begin
         handle.closed = true
+        empty!(handle.tokens)
         if loop.onjob !== nothing && !isempty(handle.jobs)
             for item in handle.jobs
                 push!(loop.jobs, item::_PendingJob{JT})
@@ -679,18 +766,26 @@ function _close_loop!(loop::Loop{F, G, J, JT}) where {F, G, J, JT}
             empty!(handle.jobs)
         end
     end
-    # Close the underlying transport directly so teardown skips blocking TLS close_notify.
-    foreach(slot -> _gone(slot) || close(_tcp(slot.conn)), values(loop.slots))
-    empty!(loop.slots)
-    if loop.onjob !== nothing
+    # Queued jobs have no useful work after a forced stop. Running jobs own
+    # their decrement and can finish independently of the loop.
+    try
+        for slot in values(loop.slots)
+            close(_tcp(slot.conn))
+            _retire_slot!(slot)
+        end
+        empty!(loop.slots)
         for item in loop.jobs
-            _spawn_on_pool(() -> _run_job(loop.onjob, item), handle.threadpool)
+            @atomic item.watch.jobs -= 1
         end
         empty!(loop.jobs)
+    finally
+        try
+            close(loop.doorbell)
+        finally
+            handle.wakefd < 0 || SocketOps.close_socket_nothrow(handle.wakefd)
+            SocketOps.close_socket_nothrow(handle.fd)
+        end
     end
-    close(loop.doorbell)
-    handle.wakefd < 0 || SocketOps.close_socket_nothrow(handle.wakefd)
-    SocketOps.close_socket_nothrow(handle.fd)
     return nothing
 end
 
@@ -702,12 +797,11 @@ function _serve_with_loops(
         listener::L,
         nloops::Int,
         pool::Symbol,
-        drain_timeout_ns::Int64,
+        ctrl::_Control,
         ready,
         ::Type{C},
         ::Type{S},
     ) where {F, G, J, JT, L, C, S}
-    ctrl = _Control(listener, drain_timeout_ns)
     @atomic ctrl.awake = nloops
     loops = Loop{F, G, J, JT, L, C, S}[]
     try
@@ -716,9 +810,11 @@ function _serve_with_loops(
             push!(loops, loop)
             push!(ctrl.handles, loop.handle)
         end
-        # Take the listener off the shared poller; loop 1 watches for listener close.
+        # Transfer ownership last so a failed startup leaves the listener usable.
+        for i in 2:nloops
+            _watch_listener!(loops[i], true)
+        end
         IOPoll._watch!(_pfd(listener), Watch(loops[1].handle, LISTEN_TOKEN))
-        foreach(loop -> _watch_listener!(loop, true), loops[2:end])
     catch
         foreach(_close_loop!, loops)
         rethrow()
@@ -748,7 +844,6 @@ mutable struct Tasks{F, G, L, C, S}
     const pool::Symbol
     # Protected by `ctrl.lock`.
     const slots::Set{Slot{C, S}}
-    @atomic accepting::Bool
 end
 
 function _serve_with_tasks(
@@ -756,20 +851,23 @@ function _serve_with_tasks(
         setup::G,
         listener::L,
         pool::Symbol,
-        drain_timeout_ns::Int64,
+        ctrl::_Control,
         ready,
         ::Type{C},
         ::Type{S},
     ) where {F, G, L, C, S}
-    ctrl = _Control(listener, drain_timeout_ns)
-    handle = LoopHandle(Cint(-1), Cint(-1), pool, ctrl.wake)
-    tasks = Tasks{F, G, L, C, S}(f, setup, listener, ctrl, handle, pool, Set{Slot{C, S}}(), true)
+    # Socket closes, stop requests and the drain deadline all wake the
+    # same waiter. There is no separate timer callback task to schedule.
+    timer = IOPoll.TimerState()
+    handle = LoopHandle(Cint(-1), Cint(-1), pool, timer.waiter)
+    tasks = Tasks{F, G, L, C, S}(f, setup, listener, ctrl, handle, pool, Set{Slot{C, S}}())
     push!(ctrl.handles, handle)
     accepting = _spawn_on_pool(() -> _accept_with_tasks(tasks), pool)
     ready === nothing || notify(ready)
     try
-        _supervise(tasks)
+        _supervise(tasks, timer)
     finally
+        IOPoll._close_timer!(timer)
         close(listener)
         wait(accepting)
     end
@@ -779,7 +877,7 @@ end
 function _accept_with_tasks(tasks::Tasks)
     delay_s = 0.005
     try
-        while true
+        while isopen(tasks.listener) && (@atomic tasks.ctrl.stop) == 0
             conn = try
                 _accept_one(tasks.listener)
             catch err
@@ -795,92 +893,117 @@ function _accept_with_tasks(tasks::Tasks)
         end
     finally
         _stop!(tasks.ctrl)
-        @atomic tasks.accepting = false
-        notify(tasks.ctrl.wake)
     end
 end
 
-function _supervise(tasks::Tasks)
+function _supervise(tasks::Tasks, timer::IOPoll.TimerState)
     ctrl = tasks.ctrl
     handle = tasks.handle
-    timer = nothing
-    stop = Int64(0)
-    while true
-        wait(ctrl.wake)
-        deadline = @atomic :acquire ctrl.stop
-        deadline == 0 && continue
-        if stop == 0
-            @atomic handle.draining = true
-            for slot in (@lock ctrl.lock collect(tasks.slots))
-                if !_gone(slot)
-                    if !slot.ready
-                        close(_tcp(slot.conn))
-                    else
-                        IOPoll._wake_waiters!(slot.pfd.pd, IOPoll.PollMode.READ)
-                    end
-                end
+    while (@atomic ctrl.stop) == 0
+        IOPoll.pollwait!(timer.waiter)
+    end
+    # _start_connection_task! checks stop under the same lock as insertion,
+    # so this snapshot covers every socket still owned by the supervisor.
+    @atomic handle.draining = true
+    slots = @lock ctrl.lock collect(tasks.slots)
+    if Int64(time_ns()) < (@atomic ctrl.stop)
+        for slot in slots
+            if !(@atomic slot.ready)
+                close(_tcp(slot.conn))
+            else
+                IOPoll._wake_waiters!(slot.pfd.pd, IOPoll.PollMode.READ)
             end
         end
-        if deadline != stop
-            stop = deadline
-            timer === nothing || close(timer)
-            timer = nothing
-            left_s = max(0.0, (deadline - Int64(time_ns())) / 1.0e9)
-            deadline == NEVER || (timer = Timer(_ -> notify(ctrl.wake), left_s))
+    end
+    while !isempty(slots)
+        filter!(slots) do slot
+            _gone(slot) || return true
+            _retire_slot!(slot)
+            return false
         end
-        open = @lock ctrl.lock collect(tasks.slots)
-        any_live = any(slot -> !_gone(slot), open)
-        !any_live && !(@atomic tasks.accepting) && break
-        if Int64(time_ns()) >= stop
-            # A callback may never return, so close sockets without waiting for it.
-            foreach(slot -> _gone(slot) || close(_tcp(slot.conn)), open)
+        isempty(slots) && break
+        deadline = @atomic ctrl.stop
+        if deadline <= Int64(time_ns())
+            for slot in slots
+                close(_tcp(slot.conn))
+                _retire_slot!(slot)
+            end
             break
         end
+        if deadline != NEVER && deadline != (@atomic timer.deadline_ns)
+            if !IOPoll.schedule_timer!(timer, deadline)
+                _stop!(ctrl, Int64(time_ns()))
+                continue
+            end
+        end
+        IOPoll.pollwait!(timer.waiter)
     end
-    timer === nothing || close(timer)
     return nothing
 end
 
 function _start_connection_task!(tasks::Tasks{F, G, L, C, S}, conn::C) where {F, G, L, C, S}
     slot = Slot{C, S}(conn, Watch(tasks.handle, UInt64(0)))
-    if tasks.setup === nothing && !_client_starts(conn)
-        slot.ready = true
+    try
+        if tasks.setup === nothing && !_client_starts(conn)
+            @atomic slot.ready = true
+        end
+        IOPoll._watch!(slot.pfd, slot.watch)
+        accepted = @lock tasks.ctrl.lock begin
+            open = isopen(tasks.listener) && (@atomic tasks.ctrl.stop) == 0
+            open && push!(tasks.slots, slot)
+            open
+        end
+        if accepted
+            _spawn_on_pool(() -> _run_connection(tasks, slot), tasks.pool)
+        else
+            close(_tcp(conn))
+        end
+    catch
+        @lock tasks.ctrl.lock delete!(tasks.slots, slot)
+        close(_tcp(conn))
+        rethrow()
     end
-    IOPoll._watch!(slot.pfd, slot.watch)
-    @lock tasks.ctrl.lock push!(tasks.slots, slot)
-    _spawn_on_pool(() -> _run_connection(tasks, slot), tasks.pool)
     return nothing
 end
 
 function _run_connection(tasks::Tasks, slot::Slot)
     conn = slot.conn
-    told = false
     buf = Vector{UInt8}(undef, SCRATCH_BYTES)
+    done = false
     try
         while !_gone(slot)
-            if slot.ready && !_has_input(conn)
-                draining = @atomic tasks.handle.draining
-                draining && !told ? (told = true) : _wait_for_input(slot)
+            if (@atomic slot.ready) && !_has_input(conn) && (slot.told || !(@atomic tasks.handle.draining))
+                _wait_for_input(slot, done)
             end
-            _gone(slot) || _with_clean_storage(() -> _turn!(tasks.f, tasks.setup, slot, buf))
+            _gone(slot) && break
+            done = _with_clean_storage(() -> _turn!(tasks.f, tasks.setup, slot, buf))
         end
+    catch err
+        _failed(conn, err)
     finally
-        notify_supervisor = @lock tasks.ctrl.lock begin
-            delete!(tasks.slots, slot)
-            isempty(tasks.slots) || (@atomic tasks.handle.draining)
-        end
-        notify_supervisor && notify(tasks.ctrl.wake)
+        close(_tcp(conn))
+        _retire_slot!(slot)
+        @lock tasks.ctrl.lock delete!(tasks.slots, slot)
+        (@atomic tasks.handle.draining) && IOPoll._notify_loop!(tasks.handle)
     end
     return nothing
 end
 
-function _wait_for_input(slot::Slot)
+function _wait_for_input(slot::Slot, done::Bool)
     pfd = slot.pfd
     pd = pfd.pd
-    (_expired(slot.conn) || _saw_eof(slot.conn)) && (@atomic slot.watch.jobs) == 0 && return nothing
     registration = IOPoll.current_registration(pd)
-    registration === nothing && return nothing
-    if !_saw_eof(slot.conn)
+    registration === nothing && throw(IOPoll.NetClosingError())
+    # IOCP's zero-byte PROBE_READ signals readiness, never EOF. Only a real
+    # read can establish EOF. Do not rearm a probe once EOF is known.
+    if done
+        while (@atomic slot.watch.jobs) != 0 && !_gone(slot)
+            !slot.told && (@atomic slot.watch.handle.draining) && break
+            IOPoll.pollwait!(registration.read_waiter)
+        end
+    elseif !_expired(slot.conn)
+        # A newly expired deadline needs a turn even when a deferred job
+        # is waiting for that turn to finish reading the request.
         byte = Ref{UInt8}(0)
         waiting = try
             IOPoll._with_fd_ref(pfd) do fd
@@ -893,8 +1016,8 @@ function _wait_for_input(slot::Slot)
         end
         waiting || return nothing
         IOPoll.arm_waiter!(registration, IOPoll.PollMode.READ)
+        IOPoll.pollwait!(registration.read_waiter)
     end
-    IOPoll.pollwait!(registration.read_waiter)
     return nothing
 end
 
@@ -912,10 +1035,7 @@ end
 # work onto the connection's event loop without holding the connection slot.
 function _defer!(onjob::J, conn::AnyConn, job::JT) where {J, JT}
     watch = _watch(conn)
-    if watch === nothing
-        _spawn_on_pool(() -> onjob(job), :default)
-        return nothing
-    end
+    watch === nothing && return nothing
     @atomic watch.jobs += 1
     item = _PendingJob{JT}(job, conn, watch)
     handle = watch.handle
@@ -924,7 +1044,12 @@ function _defer!(onjob::J, conn::AnyConn, job::JT) where {J, JT}
             handle.closed || push!(handle.jobs, item)
             !handle.closed
         end
-        queued && return IOPoll._notify_loop!(handle)
+        if queued
+            IOPoll._notify_loop!(handle)
+        else
+            @atomic watch.jobs -= 1
+        end
+        return nothing
     end
     _spawn_on_pool(() -> _run_job(onjob, item), handle.threadpool)
     return nothing
@@ -937,10 +1062,12 @@ function _accept(
         loops::Union{Nothing, Integer} = nothing,
         threadpool::Symbol = :default,
         drain_timeout::Real = 0,
+        control::Union{Nothing, _Control} = nothing,
         use_loops::Bool = IOPoll.LOOPS_SUPPORTED,
         ready::Union{Nothing, Base.Event, Threads.Event} = nothing,
         onjob::J = nothing,
-        job_type::Type{JT} = Nothing,
+        # Preserve the type in the keyword tuple in trimmed builds.
+        job_type::Val{JT} = Val(Nothing),
     ) where {F, G, J, JT}
     pool = _resolve_threadpool(threadpool)
     nloops = if loops === nothing
@@ -949,15 +1076,15 @@ function _accept(
         loops > 0 || throw(ArgumentError("loops must be > 0"))
         Int(loops)
     end
-    drain_ns = _drain_timeout_ns(drain_timeout)
+    ctrl = control === nothing ? _Control(listener, _drain_timeout_ns(drain_timeout)) : control
     isopen(listener) || throw(IOPoll.NetClosingError())
     C = _conn_type(listener)
     S = setup === nothing ? Nothing : Base.promote_op(setup, C)
     S === Union{} && (S = Any)
     if use_loops
-        return _serve_with_loops(f, setup, onjob, JT, listener, nloops, pool, drain_ns, ready, C, S)
+        return _serve_with_loops(f, setup, onjob, JT, listener, nloops, pool, ctrl, ready, C, S)
     end
-    return _serve_with_tasks(f, setup, listener, pool, drain_ns, ready, C, S)
+    return _serve_with_tasks(f, setup, listener, pool, ctrl, ready, C, S)
 end
 
 """
@@ -989,9 +1116,9 @@ Rules for callbacks:
 - A callback may run without new input (for example on a read deadline or
   during shutdown), so handle `nothing` from `tryread!`. Unread input triggers
   another callback immediately.
-- A callback is ordinary Julia code and may wait (`read`, `write`, `sleep`, or
-  other I/O) or compute; another task takes over the loop so other connections
-  continue unobstructed.
+- A callback may wait (`read`, `write`, `sleep`, or other I/O). Another task
+  takes over the loop. CPU-bound callbacks that never yield require another
+  available thread in the pool for other connections to make progress.
 - A connection is closed automatically after `callback` returns if the peer has
   reached EOF, its read deadline was already expired and not cleared or moved,
   or `callback` threw an error.
@@ -1006,8 +1133,9 @@ Keywords:
   falls back to `:default` if no interactive threads exist).
 - `drain_timeout = 0`: seconds to wait after `close(listener)` before forcibly
   closing remaining connections. With `drain_timeout > 0` (including `Inf`),
-  each open connection receives a turn with `!isopen(listener)` so it can
-  finish and call `close(conn)`.
+  initialized connections get a turn with `!isopen(listener)` to finish and
+  call `close(conn)` if time permits. Connections still in setup or a TLS
+  handshake close immediately. Closing a socket does not interrupt unrelated work.
 
 On Windows every connection uses its own task with the same callback rules.
 """

@@ -73,14 +73,18 @@ TCP.accept(listener) do conn, buf
 end
 ```
 
-`accept(callback, listener)` runs one event loop per thread (using epoll on
-Linux and kqueue on macOS/FreeBSD; Windows uses a task per connection with the
-same rules) and blocks until `close(listener)` is called. Pass `setup = conn -> state`
-to attach per-connection state (`callback(conn, state, buf)`), `threadpool` to
-select `:default` or `:interactive`, and `drain_timeout` to let active
-connections finish after `close(listener)` (checking `!isopen(listener)` inside
-the callback). Callbacks are ordinary Julia code and may block on `read`,
-`write`, or other I/O without stalling other connections.
+`accept(callback, listener)` runs one event loop per thread by default, using
+epoll on Linux and kqueue on macOS and FreeBSD. Windows uses one task per
+connection. Select the thread pool with `threadpool = :default` or
+`threadpool = :interactive`. A callback may wait on I/O. Keep data needed
+between turns in per-connection state with `setup = conn -> state` and
+`callback(conn, state, buf)`. The loop reuses `buf` after the callback returns.
+
+`accept` blocks until you close the listener and draining finishes. By default
+the server closes all connections immediately. With a positive `drain_timeout`
+in seconds, initialized connections can finish work and call `close(conn)`
+when the callback sees `!isopen(listener)`. Use `Inf` to wait without a deadline.
+Connections still in setup or a TLS handshake close immediately.
 
 ## Stream I/O and Lifecycle
 

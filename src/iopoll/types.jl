@@ -286,12 +286,14 @@ can load it without taking that lock.
 """
 abstract type _AbstractRegistration end
 
+abstract type _LoopJob end
+
 """
     LoopHandle
 
 Cross-task channel for one event loop. `fd` is the loop's own epoll or kqueue
 descriptor (or `-1` on the task-per-connection engine); `wakefd` is a Linux
-eventfd or `-1`. `wake` is the task-per-connection supervisor's event (`nothing`
+eventfd or `-1`. `wake` is the task-per-connection supervisor's waiter (`nothing`
 on real loops). `lock` protects `tokens`, `jobs`, `closed`, and wake writes so
 that a descriptor cannot be closed and reused under a wake.
 
@@ -302,10 +304,10 @@ mutable struct LoopHandle
     const fd::Cint
     const wakefd::Cint
     const threadpool::Symbol
-    const wake::Union{Nothing, Base.Event}
+    const wake::Union{Nothing, PollWaiter}
     const lock::Base.Threads.SpinLock
     const tokens::Vector{UInt64}
-    const jobs::Vector{Any}
+    const jobs::Vector{_LoopJob}
     @atomic pending::Bool
     @atomic parked::Bool
     @atomic draining::Bool
@@ -313,8 +315,8 @@ mutable struct LoopHandle
     closed::Bool
 end
 
-LoopHandle(fd::Cint, wakefd::Cint, threadpool::Symbol = :default, wake::Union{Nothing, Base.Event} = nothing) =
-    LoopHandle(fd, wakefd, threadpool, wake, Base.Threads.SpinLock(), UInt64[], Any[], false, false, false, typemax(Int64), false)
+LoopHandle(fd::Cint, wakefd::Cint, threadpool::Symbol = :default, wake::Union{Nothing, PollWaiter} = nothing) =
+    LoopHandle(fd, wakefd, threadpool, wake, Base.Threads.SpinLock(), UInt64[], _LoopJob[], false, false, false, typemax(Int64), false)
 
 module WatchStatus
 Base.@enum T::UInt8 begin
@@ -361,8 +363,8 @@ mutable struct PollState
     @atomic wseq::UInt64
     read_timer_index::Int
     write_timer_index::Int
-    # Set while an event loop serves this socket. The socket then registers
-    # with the shared poller only if a write (or fallback read) has to wait.
+    # Private sets delegate only blocked writes to the shared poller.
+    # Task-backed connections keep their original read/write registration.
     @atomic watch::Union{Nothing, Watch}
     # A read observed the end of the peer's data.
     @atomic saw_eof::Bool

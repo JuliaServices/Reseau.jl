@@ -39,13 +39,21 @@ end
 
 function _set_open_wake!(set::Cint)::Cint
     fd = _set_check(@ccall(eventfd(0::Cuint, (EFD_NONBLOCK | EFD_CLOEXEC)::Cint)::Cint), "eventfd")
-    _set_add!(set, fd, WAKE_TOKEN)
-    return fd
+    try
+        _set_add!(set, fd, WAKE_TOKEN)
+        return fd
+    catch
+        SocketOps.close_socket_nothrow(fd)
+        rethrow()
+    end
 end
 
 function _set_wake!(handle::LoopHandle)
     counter = Ref{UInt64}(1)
-    @ccall write(handle.wakefd::Cint, counter::Ref{UInt64}, 8::Csize_t)::Cssize_t
+    while (@ccall write(handle.wakefd::Cint, counter::Ref{UInt64}, 8::Csize_t)::Cssize_t) < 0
+        # EAGAIN means an earlier wake is already pending.
+        Base.Libc.errno() == Base.Libc.EINTR || break
+    end
     return nothing
 end
 
@@ -148,7 +156,7 @@ end
 function _wake_loop!(handle::LoopHandle)
     if handle.fd == -1
         wake = handle.wake
-        wake === nothing || notify(wake)
+        wake === nothing || pollnotify!(wake)
         return nothing
     end
     (@atomic handle.parked) || return nothing
@@ -188,7 +196,12 @@ Ask a loop to look at one connection: it was closed, or it has input that the
 loop's poll cannot report.
 """
 function _notify_loop!(handle::LoopHandle, token::UInt64)
-    handle.fd == -1 || (@lock handle.lock push!(handle.tokens, token))
+    if handle.fd != -1
+        @lock handle.lock begin
+            handle.closed && return nothing
+            push!(handle.tokens, token)
+        end
+    end
     return _notify_loop!(handle)
 end
 
@@ -199,27 +212,16 @@ function _note_deadline!(handle::LoopHandle, deadline_ns::Int64)
     return nothing
 end
 
-"""
-Register a loop's socket with the shared poller, because an operation on it is
-about to wait for `mode`.
-
-A socket that only ever waits to write is registered for writing alone. Input
-then never wakes the shared poller for a socket whose input the loop handles.
-"""
-function _register_to_wait!(pd::PollState, mode::PollMode.T)::Registration
-    lock(pd.lock)
-    try
-        (@atomic :acquire pd.closing) && throw(NetClosingError())
+# Only blocked writes on private sets need the shared poller. Task-backed
+# sockets keep their original READWRITE registration throughout.
+function _register_writer!(pd::PollState)::Registration
+    @lock pd.lock begin
+        _convert_poll_error!(_check_error(pd, PollMode.WRITE), false)
         registration = current_registration(pd)
-        if registration !== nothing
-            (UInt8(registration.mode) & UInt8(mode)) == UInt8(mode) && return registration
-            _forget_registration!(pd)
-        end
-        registration = register!(pd.sysfd; mode = mode == PollMode.WRITE ? mode : PollMode.READWRITE, pollstate = pd)
-        schedule_deadlines!(pd, (@atomic pd.rd_ns), (@atomic pd.wd_ns), (@atomic pd.rseq), (@atomic pd.wseq))
+        registration === nothing || return registration
+        registration = register!(pd.sysfd; mode = PollMode.WRITE, pollstate = pd)
+        schedule_deadlines!(pd, Int64(0), (@atomic pd.wd_ns), (@atomic pd.rseq), (@atomic pd.wseq))
         return registration
-    finally
-        unlock(pd.lock)
     end
 end
 
@@ -251,16 +253,14 @@ function _watch!(fd::FD, watch::Watch)
         lock(pd.lock)
         try
             (@atomic :acquire pd.closing) && throw(_closing_error(fd.is_file))
+            (@atomic pd.watch) === nothing || throw(ArgumentError("socket already has an event loop"))
+            # Install the private filter before dropping the listener's shared
+            # registration. A failed add leaves the listener usable.
+            _enter_set!(watch, sysfd) || throw(NetClosingError())
             handle.fd == -1 || _forget_registration!(pd)
             pd.sysfd = sysfd
             @atomic :release pd.watch = watch
             @atomic :release pd.pollable = true
-            if !_enter_set!(watch, sysfd)
-                # The loop has finished. Leave the socket as an ordinary one.
-                @atomic :release pd.watch = nothing
-                _register_to_wait!(pd, PollMode.READWRITE)
-                throw(NetClosingError())
-            end
         finally
             unlock(pd.lock)
         end
@@ -319,6 +319,9 @@ function _loop_reader(pd::PollState)::Union{Nothing, PollWaiter}
     try
         (@atomic :acquire pd.closing) && throw(NetClosingError())
         (@atomic :acquire pd.watch) === watch || return nothing
+        # A deadline can expire between waitread's check and publication of
+        # the first waiter. Deadline setters and _expire_read! use this lock.
+        (@atomic pd.rd_ns) < 0 && throw(DeadlineExceededError())
         waiter = @atomic watch.reader
         if waiter === nothing
             waiter = PollWaiter()
@@ -329,7 +332,7 @@ function _loop_reader(pd::PollState)::Union{Nothing, PollWaiter}
         end
         if (@atomic watch.status) == WatchStatus.MUTED
             @atomic watch.status = WatchStatus.HELD
-            _enter_set!(watch, pd.sysfd) || return nothing
+            _enter_set!(watch, pd.sysfd) || throw(NetClosingError())
         end
         return waiter
     finally
@@ -384,24 +387,15 @@ Give a connection whose callback waited back to its loop, which may run the next
 callback at once.
 """
 function _unhold!(fd::FD, watch::Watch)
-    old = @atomicswap watch.status = WatchStatus.WATCHED
-    old == WatchStatus.MUTED && _with_watched(sysfd -> _enter_set!(watch, sysfd), fd, watch)
-    return nothing
-end
-
-"""
-Leave the shared poller after a callback that had to wait there to read, so that
-the poller does not wake for input that the loop handles.
-"""
-function _stop_waiting_to_read!(pd::PollState)
-    registration = current_registration(pd)
-    registration === nothing && return nothing
-    _mode_has_read(registration.mode) || return nothing
-    lock(pd.lock)
-    try
-        _forget_registration!(pd)
-    finally
-        unlock(pd.lock)
+    # Publish WATCHED only after restoring a muted filter. A new turn can
+    # start as soon as the loop sees WATCHED, even on an already queued token.
+    _, released = @atomicreplace watch.status WatchStatus.HELD => WatchStatus.WATCHED
+    released && return nothing
+    _with_watched(fd, watch) do sysfd
+        if (@atomic watch.status) == WatchStatus.MUTED
+            _enter_set!(watch, sysfd)
+            @atomic watch.status = WatchStatus.WATCHED
+        end
     end
     return nothing
 end

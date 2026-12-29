@@ -3065,7 +3065,12 @@ The returned `Conn` has not handshaken yet. If the listener deadline expires,
 """
 function accept(listener::Listener)::Conn
     tcp = TCP.accept(listener.listener)
-    return server(tcp, listener.config)
+    try
+        return server(tcp, listener.config)
+    catch
+        close(tcp)
+        rethrow()
+    end
 end
 
 """

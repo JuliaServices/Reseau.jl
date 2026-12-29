@@ -55,7 +55,7 @@ function _el_serve(
         use_loops = use_loops,
         ready = ready,
         onjob = onjob,
-        job_type = job_type,
+        job_type = Val(job_type),
     )
     @test timedwait(() -> istaskdone(task) || ready.set, 10.0; pollint = 0.002) === :ok
     try
@@ -560,4 +560,201 @@ end
     @test timedwait(() -> istaskdone(tls_serving), 10.0) === :ok
     wait(tls_serving)
     @test_throws TCP.NetClosingError TLS.accept(_el_echo, tls_listener)
+end
+
+@testset "drain and handoff regressions: loops=$use_loops" for use_loops in _EL_ENGINES
+    @testset "only a real read marks EOF" begin
+        observed = Channel{Tuple{Int,Bool,Bool}}(3)
+        callback = function (conn, buf)
+            before = EL._saw_eof(conn)
+            n = TCP.tryread!(conn, buf)
+            n === nothing || put!(observed, (n, before, EL._saw_eof(conn)))
+        end
+        _el_serve(callback, false, use_loops; loops=1) do listener
+            client = _el_connect(listener)
+            try
+                for byte in (0x01, 0x02)
+                    write(client, byte)
+                    @test take!(observed) == (1, false, false)
+                end
+                closewrite(client)
+                @test take!(observed) == (0, false, true)
+                @test eof(client)
+            finally
+                close(client)
+            end
+        end
+    end
+
+    @testset "a new deadline can release a waiting deferred job" begin
+        gate = Base.Event()
+        callback = function (conn, buf)
+            try
+                n = TCP.tryread!(conn, buf)
+                (n === nothing || n == 0) && return
+                EL._defer!(_el_run_test_job, conn, _ELTestJob(conn, "done", gate, nothing, 0.0))
+                TCP.set_read_deadline!(conn, 1)
+            catch err
+                err isa TCP.DeadlineExceededError || rethrow()
+                TCP.set_read_deadline!(conn, 0)
+                notify(gate)
+            end
+        end
+        _el_serve(callback, false, use_loops; loops=1, onjob=_el_run_test_job, job_type=_ELTestJob) do listener
+            client = _el_connect(listener)
+            try
+                write(client, 0x01)
+                _el_soon(() -> gate.set)
+                gate.set && @test _el_recv(client) == "done"
+            finally
+                notify(gate)
+                close(client)
+            end
+        end
+    end
+
+    @testset "an incomplete TLS record cannot hold an infinite drain" begin
+        listener = _el_listen(true)
+        ready = Base.Event()
+        control = EL._Control(listener, IOPoll.NEVER)
+        serving = Threads.@spawn EL._accept(_el_echo, listener; use_loops, loops=1, ready, control)
+        wait(ready)
+        partial = TCP.connect(TLS.addr(listener))
+        try
+            write(partial, UInt8[0x16, 0x03])
+            # Serving the next connection establishes that the first one was accepted.
+            other = _el_connect(listener)
+            _el_send(other, "ok")
+            @test _el_recv(other) == "ok"
+            close(other)
+            close(listener)
+            _el_soon(() -> istaskdone(serving))
+        finally
+            close(partial)
+            close(listener)
+            wait(serving)
+        end
+    end
+
+    @testset "a held drain callback receives one shutdown notification" begin
+        listener = _el_listen(false)
+        ready, entered, resume = Base.Event(), Base.Event(), Base.Event()
+        control = EL._Control(listener, IOPoll.NEVER)
+        calls = Channel{Nothing}(8)
+        callback = function (conn, buf)
+            if !isopen(listener)
+                put!(calls, nothing)
+                notify(entered)
+                wait(resume)
+            else
+                _el_echo(conn, buf)
+            end
+        end
+        serving = Threads.@spawn EL._accept(callback, listener; use_loops, loops=1, ready, control)
+        wait(ready)
+        client = _el_connect(listener)
+        try
+            _el_send(client, "hello")
+            @test _el_recv(client) == "hello"
+            close(listener)
+            wait(entered)
+            notify(resume)
+            take!(calls)
+            # A shorter stop must wake a parked supervisor, even after Inf.
+            EL._stop!(control, Int64(time_ns()) + 25_000_000)
+            EL._stop!(control, IOPoll.NEVER)
+            _el_soon(() -> istaskdone(serving))
+            @test !isready(calls)
+            @test eof(client)
+        finally
+            notify(resume)
+            close(listener)
+            close(client)
+            wait(serving)
+        end
+    end
+
+    @testset "waiting callbacks keep their pool and isolate task storage" begin
+        expected = Threads.nthreads(:interactive) == 0 ? :default : :interactive
+        seen = Channel{Tuple{Symbol,Bool}}(4)
+        started = Base.Event()
+        callback = function (conn, buf)
+            n = TCP.tryread!(conn, buf)
+            (n === nothing || n == 0) && return
+            clean = !haskey(task_local_storage(), :test_connection)
+            task_local_storage(:test_connection, conn)
+            if buf[1] == 0x01
+                notify(started)
+                read(conn, UInt8)
+            end
+            put!(seen, (Threads.threadpool(), clean && task_local_storage(:test_connection) === conn))
+            write(conn, buf[1])
+        end
+        _el_serve(callback, false, use_loops; loops=1, threadpool=:interactive) do listener
+            a, b = _el_connect(listener), _el_connect(listener)
+            try
+                write(a, 0x01)
+                wait(started)
+                write(b, 0x02)
+                @test read(b, UInt8) == 0x02
+                write(a, 0x00)
+                @test read(a, UInt8) == 0x01
+                write(a, 0x03)
+                @test read(a, UInt8) == 0x03
+                @test all(==((expected, true)), [take!(seen) for _ in 1:3])
+            finally
+                close(a)
+                close(b)
+            end
+        end
+    end
+end
+
+if IOPoll.LOOPS_SUPPORTED
+    @testset "one pending turn covers protocol, deadline and shutdown notifications" begin
+        listener = _el_listen(false)
+        control = EL._Control(listener, IOPoll.NEVER)
+        loop = EL.Loop(_el_echo, nothing, nothing, Nothing, listener, control, :default, TCP.Conn, Nothing)
+        client = _el_connect(listener)
+        conn = TCP.accept(listener)
+        try
+            slot = EL._add_slot!(loop, conn)
+            @atomic slot.ready = true
+            for _ in 1:32
+                EL._request_turn!(conn)
+            end
+            EL._take_messages!(loop)
+            TCP.set_read_deadline!(conn, 1)
+            EL._sweep!(loop, Int64(time_ns()))
+            EL._start_draining!(loop)
+            @test only(loop.again) === slot
+        finally
+            EL._close_loop!(loop)
+            close(conn)
+            close(client)
+            close(listener)
+        end
+    end
+
+    @testset "deadline between the read check and waiter publication" begin
+        ready = Channel{TCP.Conn}(1)
+        gate = Base.Event()
+        _el_serve((conn, _, buf) -> _el_echo(conn, buf), false, true; setup=conn -> (put!(ready, conn); wait(gate))) do listener
+            client = _el_connect(listener)
+            try
+                conn = take!(ready)
+                pd = EL._pfd(conn).pd
+                TCP.set_read_deadline!(conn, 1)
+                @test_throws TCP.DeadlineExceededError IOPoll._loop_reader(pd)
+                TCP.set_read_deadline!(conn, 0)
+                @test TCP.local_addr(conn) == TCP.addr(listener)
+                @test_throws ArgumentError IOPoll._watch!(EL._pfd(conn), EL._watch(conn))
+                close(conn)
+                @test (@atomic pd.watch) === nothing
+            finally
+                notify(gate)
+                close(client)
+            end
+        end
+    end
 end
