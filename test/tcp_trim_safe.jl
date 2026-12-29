@@ -83,9 +83,9 @@ function run_tcp_callback_sample(tasks::Bool)::Nothing
         end
         # Leave the connection open for the drain timer to close.
         if tasks
-            Reseau.EventLoops._accept(callback, listener; use_loops=false, drain_timeout=0.01)
+            NC._accept(callback, listener; use_loops=false, drain_timeout=0.01)
         else
-            NC.accept(callback, listener; loops=1, drain_timeout=0.01)
+            NC.accept(callback, listener; drain_timeout=0.01)
         end
         read(client, UInt8) == 0x61 || error("callback payload mismatch")
         eof(client) || error("expected the drain deadline to close the connection")

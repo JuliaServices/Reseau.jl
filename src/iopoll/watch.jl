@@ -139,7 +139,7 @@ end
 else
 
 # IOCP reports finished operations, not sockets with input. Every connection
-# gets a task instead; see `EventLoops`.
+# gets a task instead; see `TCP._serve_with_tasks`.
 const LOOPS_SUPPORTED = false
 const SetEvent = UInt8
 _set_open()::Cint = Cint(-1)

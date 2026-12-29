@@ -151,7 +151,7 @@ change must keep these guarantees:
   Julia's task ownership: a public park/wake/cancel protocol for external
   waitables, based on Base's private `park.jl`, plus a batch-ready operation.
   Don't manage Julia's private task-ownership fields from Reseau, except in
-  `src/5_event_loops.jl` where runner task-local storage isolation
+  `src/tcp/event_loops.jl` where runner task-local storage isolation
   (`task.storage`), same-thread standby pinning (`jl_set_task_tid`), and
   threadpool placement (`_spawn_set_thrpool`) are isolated behind the event-loop
   engine until a public Julia API exists. The Julia 1.14 cancellation design is

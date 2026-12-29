@@ -3073,6 +3073,45 @@ function accept(listener::Listener)::Conn
     end
 end
 
+# Event-loop hooks for `TCP._accept` on `TLS.Listener` / `TLS.Conn`.
+@inline TCP._tcp(x::Conn) = x.tcp
+@inline TCP._tcp(x::Listener) = x.listener
+@inline TCP._set_read_deadline!(conn::Conn, ns::Integer) = set_read_deadline!(conn, ns)
+@inline TCP._accept_one(listener::Listener) = accept(listener)
+TCP._conn_type(::Listener) = Conn
+TCP._wrap(listener::Listener, conn::TCP.Conn) = server(conn, listener.config)
+TCP._prepare!(conn::Conn) = handshake!(conn)
+TCP._client_starts(conn::Conn) = !_handshake_complete(conn)
+TCP._has_input(conn::Conn) = !TCP._saw_eof(conn) && _has_buffered_input(conn)
+TCP._is_connection_error(::Conn, @nospecialize(err))::Bool =
+    TCP._is_tcp_connection_error(err) || err isa TLSError || err isa TLSHandshakeTimeoutError
+
+function TCP._limit_handshake!(slot::TCP._Slot{Conn})
+    timeout_ns = slot.conn.config.handshake_timeout_ns
+    timeout_ns > 0 || return nothing
+    slot.handshake_deadline = true
+    set_read_deadline!(slot.conn, _deadline_after_ns(timeout_ns))
+    return nothing
+end
+
+"""
+    accept(callback, listener::TLS.Listener; setup = nothing, threadpool = :default, drain_timeout = 0)
+
+Event-loop accept overload for [`TLS.Listener`](@ref), mirroring
+[`TCP.accept(callback, listener)`](@ref Reseau.TCP.accept). Completes each
+connection's TLS handshake (bounded by `Config.handshake_timeout_ns`) before
+calling `setup` or `callback`.
+"""
+function accept(
+        f::F,
+        listener::Listener;
+        setup::G = nothing,
+        threadpool::Symbol = :default,
+        drain_timeout::Real = 0,
+    )::Nothing where {F, G}
+    return TCP._accept(f, listener; setup = setup, threadpool = threadpool, drain_timeout = drain_timeout)
+end
+
 """
     isopen(listener) -> Bool
 

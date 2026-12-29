@@ -1,8 +1,8 @@
 using Test
 using Reseau
-using Reseau: EventLoops, IOPoll
+using Reseau: IOPoll
 
-const EL = EventLoops
+const EL = TCP
 const _EL_CERT = joinpath(@__DIR__, "resources", "unittests.crt")
 const _EL_KEY = joinpath(@__DIR__, "resources", "unittests.key")
 
@@ -534,11 +534,12 @@ end
 
 @testset "event loops: public API and arguments" begin
     listener = _el_listen(false)
-    @test_throws ArgumentError TCP.accept(_el_echo, listener; loops = 0)
+    @test_throws MethodError TCP.accept(_el_echo, listener; loops = 1)
+    @test_throws ArgumentError TCP._accept(_el_echo, listener; loops = 0)
     @test_throws ArgumentError TCP.accept(_el_echo, listener; threadpool = :bogus)
     @test_throws ArgumentError TCP.accept(_el_echo, listener; drain_timeout = -1)
     @test_throws ArgumentError TCP.accept(_el_echo, listener; drain_timeout = NaN)
-    # Public blocking TCP.accept(f, listener) smoke test.
+    # Public blocking TCP.accept(f, listener) smoke test (stateless and with setup).
     serving = Threads.@spawn TCP.accept(_el_echo, listener)
     c = TCP.connect(TCP.addr(listener))
     write(c, "hello")
@@ -549,12 +550,17 @@ end
     wait(serving)
     @test_throws TCP.NetClosingError TCP.accept(_el_echo, listener)
 
-    # Public blocking TLS.accept(f, listener) smoke test.
+    # Public blocking TLS.accept(f, listener; setup = ...) smoke test.
     tls_listener = _el_listen(true)
-    tls_serving = Threads.@spawn TLS.accept(_el_echo, tls_listener)
+    @test_throws MethodError TLS.accept(_el_echo, tls_listener; loops = 1)
+    tls_serving = Threads.@spawn TLS.accept((conn, prefix, buf) -> begin
+        n = TLS.tryread!(conn, buf)
+        (n === nothing || n == 0) && return
+        write(conn, prefix, view(buf, 1:n))
+    end, tls_listener; setup = _ -> "tls:")
     tc = _el_connect(tls_listener)
     write(tc, "hello")
-    @test String(read!(tc, Vector{UInt8}(undef, 5))) == "hello"
+    @test String(read!(tc, Vector{UInt8}(undef, 9))) == "tls:hello"
     close(tc)
     close(tls_listener)
     @test timedwait(() -> istaskdone(tls_serving), 10.0) === :ok
@@ -714,7 +720,7 @@ if IOPoll.LOOPS_SUPPORTED
     @testset "one pending turn covers protocol, deadline and shutdown notifications" begin
         listener = _el_listen(false)
         control = EL._Control(listener, IOPoll.NEVER)
-        loop = EL.Loop(_el_echo, nothing, nothing, Nothing, listener, control, :default, TCP.Conn, Nothing)
+        loop = EL._Loop(_el_echo, nothing, nothing, Nothing, listener, control, :default, TCP.Conn, Nothing)
         client = _el_connect(listener)
         conn = TCP.accept(listener)
         try

@@ -15,7 +15,7 @@ including:
 """
 module TCP
 
-using ..Reseau: ByteMemory, MutableByteBuffer
+using ..Reseau: ByteMemory, MutableByteBuffer, _new_task
 using ..Reseau.IOPoll
 using ..Reseau.SocketOps
 using ..Reseau.NetCommon: SocketAddr, SocketAddrV4, SocketAddrV6, SocketEndpoint, FD,
@@ -883,5 +883,7 @@ function Base.show(io::IO, listener::Listener)
     print(io, ", ", _show_state(listener), ")")
     return nothing
 end
+
+include("tcp/event_loops.jl")
 
 end

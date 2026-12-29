@@ -73,7 +73,7 @@ TCP.accept(listener) do conn, buf
 end
 ```
 
-`accept(callback, listener)` runs one event loop per thread by default, using
+`accept(callback, listener)` runs one event loop per thread, using
 epoll on Linux and kqueue on macOS and FreeBSD. Windows uses one task per
 connection. Select the thread pool with `threadpool = :default` or
 `threadpool = :interactive`. A callback may wait on I/O. Keep data needed
