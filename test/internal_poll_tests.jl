@@ -919,11 +919,26 @@ end
                 IP.shutdown!()
             end
         end
+        @testset "fdlock acquires and releases exactly one reference" begin
+            # On AArch64 an exclusive store can need a retry even without
+            # contention. Check ownership before proceeding to the next lock.
+            function check_uncontended_lock(n)
+                mu = IP.FDLock()
+                for _ in 1:n
+                    IP._fdlock_rwlock!(mu, true, true) || return false
+                    (@atomic mu.state) == (IP._MUTEX_RLOCK | IP._MUTEX_REF) || return false
+                    IP._fdlock_rwunlock!(mu, true) && return false
+                    (@atomic mu.state) == 0 || return false
+                end
+                return true
+            end
+            @test check_uncontended_lock(Sys.ARCH === :aarch64 && VERSION < v"1.11-" ? 10_000_000 : 1)
+        end
         @testset "fdlock close wakes queued waiters" begin
             mu = IP.FDLock()
             @test IP._fdlock_rwlock!(mu, true, true)
             waiters = [errormonitor(Threads.@spawn IP._fdlock_rwlock!(mu, true, true)) for _ in 1:32]
-            # The write lock is held, so no waiter can have acquired it; a
+            # The read lock is held, so no waiter can have acquired it. A
             # completed waiter here means the lock was wrongly granted.
             @test !any(istaskdone, waiters)
             @test IP._fdlock_incref_and_close!(mu)

@@ -554,6 +554,9 @@ function _submit_iocp_op!(
         end
         @atomic :release op.active = false
         if err == _WSAEWOULDBLOCK || err == _WSAEINPROGRESS || err == _WSAEALREADY || err == _WSAENOTCONN
+            # No operation was queued, so no completion can wake this waiter.
+            # Retry the socket operation without reporting an error or EOF.
+            _notify_registration!(registration, op.mode)
             return Int32(0)
         end
         @atomic :release registration.event_err = true

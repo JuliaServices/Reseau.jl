@@ -35,4 +35,6 @@ else
     include("iopoll/kqueue.jl")
 end
 
+include("iopoll/watch.jl")
+
 end

@@ -67,10 +67,41 @@ function run_tcp_trim_sample(updates::Int)::Nothing
     return nothing
 end
 
+# Connect and queue input before entering blocking accept. A working trimmed
+# server needs the scheduler's runner methods as well as the accept method.
+function run_tcp_callback_sample(tasks::Bool)::Nothing
+    listener = NC.listen(NC.loopback_addr(0))
+    client = nothing
+    try
+        client = NC.connect(NC.addr(listener)::NC.SocketAddrV4)
+        write(client, 0x61)
+        callback = function (conn, buf)
+            n = NC.tryread!(conn, buf)
+            n === nothing && return
+            n > 0 && write(conn, buf[1])
+            close(listener)
+        end
+        # Leave the connection open for the drain timer to close.
+        if tasks
+            NC._accept(callback, listener; use_loops=false, drain_timeout=0.01)
+        else
+            NC.accept(callback, listener; drain_timeout=0.01)
+        end
+        read(client, UInt8) == 0x61 || error("callback payload mismatch")
+        eof(client) || error("expected the drain deadline to close the connection")
+    finally
+        _close_quiet!(client)
+        _close_quiet!(listener)
+    end
+    return nothing
+end
+
 function @main(args::Vector{String})::Cint
     updates = isempty(args) ? 32 : parse(Int, only(args))
     1 <= updates <= 100_000 || throw(ArgumentError("deadline updates must be between 1 and 100000"))
     run_tcp_trim_sample(updates)
+    run_tcp_callback_sample(false)
+    IP.LOOPS_SUPPORTED && run_tcp_callback_sample(true)
     return 0
 end
 

@@ -46,7 +46,10 @@ function _peek_eof(conn::_StreamConn)::Bool
             if n > 0
                 return false
             end
-            n == 0 && return true
+            if n == 0
+                @atomic :release pfd.pd.saw_eof = true
+                return true
+            end
             errno = SocketOps.last_error()
             if errno == Int32(Base.Libc.EAGAIN) && IOPoll.pollable(pfd.pd)
                 IOPoll.waitread(pfd.pd, pfd.is_file)
@@ -288,6 +291,7 @@ function _tryread!(conn::_StreamConn, ptr::Ptr{UInt8}, nbytes::Int)::Union{Int, 
         # All stream descriptors, including IOCP sockets, are nonblocking. The
         # read lock excludes overlapped reads while this synchronous recv runs.
         n = SocketOps.recv_from!(pfd.sysfd, ptr, Csize_t(min(nbytes, 1 << 30)))
+        n == 0 && (@atomic :release pfd.pd.saw_eof = true)
         n >= 0 && return Int(n)
         errno = SocketOps.last_error()
         errno == Int32(Base.Libc.EAGAIN) && return nothing

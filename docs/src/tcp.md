@@ -58,6 +58,41 @@ Those knobs feed the resolver layer described in [Name Resolution](@ref name-res
 the actual socket lifecycle still lands in the same `TCP.Conn` and
 `TCP.Listener` types.
 
+### Event-Loop `accept(callback, listener)`
+
+For servers handling many small requests or many idle connections, pass a
+callback directly to `TCP.accept` (or `TLS.accept`):
+
+```julia
+listener = TCP.listen("tcp", "127.0.0.1:8080")
+TCP.accept(listener) do conn, buf
+    n = TCP.tryread!(conn, buf)
+    n === nothing && return          # no bytes ready right now
+    n == 0 && return close(conn)     # peer closed write side
+    write(conn, view(buf, 1:n))
+end
+```
+
+Linux uses epoll and macOS and FreeBSD use kqueue, with one event loop per
+thread in the selected pool. Windows uses one task per connection. The
+default pool is `:default`. Pass `threadpool = :interactive` to use interactive
+threads when available.
+
+Callbacks can wait on I/O. Only one callback runs at a time for each
+connection. To keep state between calls, pass `setup = conn -> state` and
+define `callback(conn, state, buf)`. Copy any bytes you need to keep. The
+server reuses the buffer as soon as the callback returns.
+
+Unread input triggers another call. A read deadline or shutdown can also
+trigger a call without any new input. Handle `nothing` from `tryread!` and
+clear or move an expired deadline to keep the connection open.
+
+`accept` blocks until you close the listener and draining finishes. By default
+the server closes all connections immediately. With a positive `drain_timeout`
+in seconds, initialized connections can finish work and call `close(conn)`
+when the callback sees `!isopen(listener)`. Use `Inf` to wait without a deadline.
+Connections still in setup or a TLS handshake close immediately.
+
 ## Stream I/O and Lifecycle
 
 `TCP.Conn` follows Julia's standard stream conventions for `read!`, `write`,

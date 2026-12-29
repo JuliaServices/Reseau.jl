@@ -160,3 +160,13 @@ end
 macro gcsafe_win32_ccall(expr)
     return _gcsafe_ccall_lower(WIN32_CCONV, expr)
 end
+
+# The scheduler calls a task body dynamically. Keep its concrete call method
+# reachable in trimmed images even when the task never runs at build time.
+const _TRIM_TASK_CALL_EDGE = Ref(false)
+function _new_task(body::F) where {F}
+    if _TRIM_TASK_CALL_EDGE[]
+        @noinline body()
+    end
+    return Task(body)
+end

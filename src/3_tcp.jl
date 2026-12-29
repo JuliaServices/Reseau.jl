@@ -15,7 +15,7 @@ including:
 """
 module TCP
 
-using ..Reseau: ByteMemory, MutableByteBuffer
+using ..Reseau: ByteMemory, MutableByteBuffer, _new_task
 using ..Reseau.IOPoll
 using ..Reseau.SocketOps
 using ..Reseau.NetCommon: SocketAddr, SocketAddrV4, SocketAddrV6, SocketEndpoint, FD,
@@ -819,10 +819,22 @@ end
 """
     local_addr(conn) -> Union{Nothing, SocketAddr}
 
-Return the cached local endpoint for `conn`, if known.
+Return the local endpoint for `conn`, if known. Connections accepted by an
+event loop look it up on the first call while the socket is open.
 """
 function local_addr(conn::Conn)::Union{Nothing, SocketAddr}
-    return conn.fd.laddr
+    fd = conn.fd
+    # Event-loop accept leaves this syscall to the first caller that needs it.
+    return @lock fd.pfd.pd.lock begin
+        if fd.laddr === nothing && (@atomic :acquire fd.pfd.pd.watch) !== nothing
+            try
+                IOPoll._with_fd_ref(_ -> _set_local_addr!(fd), fd.pfd)
+            catch err
+                err isa IOPoll.NetClosingError || rethrow()
+            end
+        end
+        fd.laddr
+    end
 end
 
 """
@@ -872,5 +884,7 @@ function Base.show(io::IO, listener::Listener)
     print(io, ", ", _show_state(listener), ")")
     return nothing
 end
+
+include("tcp/event_loops.jl")
 
 end

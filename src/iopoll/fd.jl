@@ -124,6 +124,8 @@ Returns `nothing`.
 """
 function _wake_waiters!(pd::PollState, mode::PollMode.T)
     (@atomic :acquire pd.pollable) || return nothing
+    watch = @atomic :acquire pd.watch
+    watch === nothing || !_mode_has_read(mode) || _wake_loop_reader!(watch, PollWakeReason.CANCELED)
     registration = current_registration(pd)
     registration === nothing && return nothing
     _notify_registration!(registration, mode, PollWakeReason.CANCELED)
@@ -251,7 +253,15 @@ function _set_deadline_impl!(fd::FD, deadline_ns::Integer, mode::PollMode.T)
         end
         # Replace this descriptor's heap entries. If another setter published
         # a newer snapshot first, its sequence numbers reject this older one.
-        schedule_deadlines!(pd, rd_ns, wd_ns, rseq, wseq)
+        # A loop's socket has no entries until it registers to wait, which
+        # reads the deadlines set here.
+        registration = current_registration(pd)
+        if registration !== nothing
+            shared_rd = _mode_has_read(registration.mode) ? rd_ns : Int64(0)
+            schedule_deadlines!(pd, shared_rd, wd_ns, rseq, wseq)
+        end
+        watch = @atomic :acquire pd.watch
+        watch === nothing || !_mode_has_read(mode) || rd_ns == 0 || _note_deadline!(watch.handle, rd_ns)
         if wake_read && wake_write
             _wake_waiters!(pd, PollMode.READWRITE)
         elseif wake_read
@@ -297,15 +307,24 @@ Tear down polling state for a descriptor and deregister from the runtime poller.
 Returns `nothing`.
 """
 function Base.close(pd::PollState)
+    watch = nothing
     was_pollable = false
     lock(pd.lock)
     try
         was_pollable = @atomic :acquire pd.pollable
         @atomic :release pd.pollable = false
+        watch = @atomicswap pd.watch = nothing
     finally
         unlock(pd.lock)
     end
-    was_pollable && _is_valid_fd(pd.sysfd) && deregister!(pd)
+    try
+        was_pollable && current_registration(pd) !== nothing && deregister!(pd)
+    finally
+        if watch !== nothing
+            _wake_loop_reader!(watch, PollWakeReason.CANCELED)
+            _notify_loop!(watch.handle, watch.token)
+        end
+    end
     return nothing
 end
 
@@ -384,9 +403,13 @@ function waitread(pd::PollState, is_file::Bool = false)
     while true
         _convert_poll_error!(_check_error(pd, PollMode.READ), is_file)
         pollable(pd) || throw(ArgumentError("waiting for unsupported file type"))
-        registration = _poll_registration(pd)
-        arm_waiter!(registration, PollMode.READ)
-        reason = pollwait!(registration.read_waiter)
+        waiter = _loop_reader(pd)
+        if waiter === nothing
+            registration = _poll_registration(pd)
+            arm_waiter!(registration, PollMode.READ)
+            waiter = registration.read_waiter
+        end
+        reason = pollwait!(waiter)
         reason == PollWakeReason.READY && return nothing
         err = _check_error(pd, PollMode.READ)
         err == _POLL_NO_ERROR && continue
@@ -404,7 +427,7 @@ function waitwrite(pd::PollState, is_file::Bool = false)
     while true
         _convert_poll_error!(_check_error(pd, PollMode.WRITE), is_file)
         pollable(pd) || throw(ArgumentError("waiting for unsupported file type"))
-        registration = _poll_registration(pd)
+        registration = (@atomic :acquire pd.watch) === nothing ? _poll_registration(pd) : _register_writer!(pd)
         arm_waiter!(registration, PollMode.WRITE)
         reason = pollwait!(registration.write_waiter)
         reason == PollWakeReason.READY && return nothing
@@ -648,12 +671,15 @@ function _fd_write_unlock!(fd::FD)
 end
 
 function _destroy!(fd::FD)
-    close(fd.pd)
-    if _is_valid_fd(fd.sysfd)
-        SocketOps.close_socket_nothrow(fd.sysfd)
-        fd.sysfd = INVALID_FD
+    try
+        close(fd.pd)
+    finally
+        if _is_valid_fd(fd.sysfd)
+            SocketOps.close_socket_nothrow(fd.sysfd)
+            fd.sysfd = INVALID_FD
+        end
+        Base.release(fd.csema)
     end
-    Base.release(fd.csema)
     return nothing
 end
 
@@ -852,6 +878,7 @@ function _read_ptr_some!(fd::FD, p::Ptr{UInt8}, nbytes::Int, root=nothing)::Int
                 end
                 result == Int32(0) || throw(SystemError("read", Int(result)))
                 if bytes == UInt32(0) && fd.zero_read_is_eof
+                    @atomic :release fd.pd.saw_eof = true
                     throw(EOFError())
                 end
                 raw_pointer && unsafe_copyto!(p, io_ptr, Int(bytes))
@@ -867,6 +894,7 @@ function _read_ptr_some!(fd::FD, p::Ptr{UInt8}, nbytes::Int, root=nothing)::Int
             n = SocketOps.read_once!(fd.sysfd, p, Csize_t(read_size))
             if n >= 0
                 if n == 0 && fd.zero_read_is_eof
+                    @atomic :release fd.pd.saw_eof = true
                     throw(EOFError())
                 end
                 return Int(n)

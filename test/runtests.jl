@@ -53,6 +53,7 @@ test_files = [
     "precompile_workload_tests.jl",
     "tls_public_api_tests.jl",
     "tryread_tests.jl",
+    "event_loop_tests.jl",
     "trim_compile_tests.jl",
 ]
 

@@ -1955,6 +1955,13 @@ end
     return _tls_buffer_available(state.plaintext_buffer, state.plaintext_buffer_pos)
 end
 
+# Records that the reader observed the end of the peer's data. Transport EOF
+# marks `saw_eof` directly in `IOPoll`/`NetCommon`.
+function _mark_eof!(conn::Conn)::Bool
+    @atomic :release conn.tcp.fd.pfd.pd.saw_eof = true
+    return true
+end
+
 # Read paths all follow the same pattern:
 # 1. ensure the handshake completed,
 # 2. drain any buffered plaintext,
@@ -1966,7 +1973,7 @@ function _native_tls13_fill_plaintext!(conn::Conn; block::Bool = true)::Bool
     while true
         _tls13_handle_post_handshake_messages!(conn, state; block)
         _tls_buffer_available(state.plaintext_buffer, state.plaintext_buffer_pos) > 0 && return true
-        state.peer_close_notify && throw(EOFError())
+        state.peer_close_notify && _mark_eof!(conn) && throw(EOFError())
         !block && records == 16 && return false
         records += 1
         _tls13_read_record!(conn.tcp, state; block) || return false
@@ -1978,7 +1985,7 @@ function _native_tls12_fill_plaintext!(conn::Conn; block::Bool = true)::Bool
     records = 0
     while true
         _tls_buffer_available(state.plaintext_buffer, state.plaintext_buffer_pos) > 0 && return true
-        state.peer_close_notify && throw(EOFError())
+        state.peer_close_notify && _mark_eof!(conn) && throw(EOFError())
         !block && records == 16 && return false
         records += 1
         _tls12_read_record!(conn.tcp, state; block) || return false
@@ -2017,6 +2024,31 @@ function _native_tls12_take_plaintext!(conn::Conn, ptr::Ptr{UInt8}, nbytes::Int;
         state.plaintext_buffer_pos = 1
     end
     return n
+end
+
+# Whether `tryread!` can return without another socket read: decrypted bytes,
+# a complete record buffered alongside an earlier one, or peer close_notify.
+function _has_buffered_input(conn::Conn)::Bool
+    _handshake_complete(conn) || return false
+    lock(conn.read_lock)
+    try
+        state = conn.native_state
+        state isa _TLS13NativeClientState && return _has_buffered_input(state)
+        state isa _TLS12NativeState && return _has_buffered_input(state)
+        return false
+    finally
+        unlock(conn.read_lock)
+    end
+end
+
+function _has_buffered_input(state::Union{_TLS13NativeClientState, _TLS12NativeState})::Bool
+    state.peer_close_notify && return true
+    _tls_buffer_available(state.plaintext_buffer, state.plaintext_buffer_pos) > 0 && return true
+    start = state.record_consumed
+    received = state.record_received - start
+    received >= 5 || return false
+    payload = (Int(state.record_buffer[start + 4]) << 8) | Int(state.record_buffer[start + 5])
+    return received >= 5 + payload
 end
 
 @inline function _pending_plaintext(conn::Conn)::Int
@@ -2127,7 +2159,7 @@ function _peek_eof(conn::Conn)::Bool
             while true
                 _tls13_handle_post_handshake_messages!(conn, state)
                 _tls_buffer_available(state.plaintext_buffer, state.plaintext_buffer_pos) > 0 && return false
-                state.peer_close_notify && return true
+                state.peer_close_notify && return _mark_eof!(conn)
                 _tls13_read_record!(conn.tcp, state)
             end
         end
@@ -2135,7 +2167,7 @@ function _peek_eof(conn::Conn)::Bool
             state = _native_tls12_state(conn)
             while true
                 _tls_buffer_available(state.plaintext_buffer, state.plaintext_buffer_pos) > 0 && return false
-                state.peer_close_notify && return true
+                state.peer_close_notify && return _mark_eof!(conn)
                 _tls12_read_record!(conn.tcp, state)
             end
         end
@@ -3033,7 +3065,52 @@ The returned `Conn` has not handshaken yet. If the listener deadline expires,
 """
 function accept(listener::Listener)::Conn
     tcp = TCP.accept(listener.listener)
-    return server(tcp, listener.config)
+    try
+        return server(tcp, listener.config)
+    catch
+        close(tcp)
+        rethrow()
+    end
+end
+
+# Event-loop hooks for `TCP._accept` on `TLS.Listener` / `TLS.Conn`.
+@inline TCP._tcp(x::Conn) = x.tcp
+@inline TCP._tcp(x::Listener) = x.listener
+@inline TCP._accept_one(listener::Listener) = accept(listener)
+TCP._conn_type(::Listener) = Conn
+TCP._wrap(listener::Listener, conn::TCP.Conn) = server(conn, listener.config)
+TCP._prepare!(conn::Conn) = handshake!(conn)
+TCP._client_starts(conn::Conn) = !_handshake_complete(conn)
+TCP._has_input(conn::Conn) = !TCP._saw_eof(conn) && _has_buffered_input(conn)
+TCP._is_connection_error(::Conn, @nospecialize(err))::Bool =
+    TCP._is_tcp_connection_error(err) || err isa TLSError || err isa TLSHandshakeTimeoutError
+
+function TCP._limit_handshake!(slot::TCP._Slot{Conn})
+    timeout_ns = slot.conn.config.handshake_timeout_ns
+    timeout_ns > 0 || return nothing
+    slot.handshake_deadline = true
+    # The wait for ClientHello and the handshake share one timeout, including
+    # writes made after the client starts speaking.
+    set_deadline!(slot.conn, _deadline_after_ns(timeout_ns))
+    return nothing
+end
+
+"""
+    accept(callback, listener::TLS.Listener; setup = nothing, threadpool = :default, drain_timeout = 0)
+
+Event-loop accept overload for [`TLS.Listener`](@ref), mirroring
+[`TCP.accept(callback, listener)`](@ref Reseau.TCP.accept). Completes each
+connection's TLS handshake (bounded by `Config.handshake_timeout_ns`) before
+calling `setup` or `callback`.
+"""
+function accept(
+        f::F,
+        listener::Listener;
+        setup::G = nothing,
+        threadpool::Symbol = :default,
+        drain_timeout::Real = 0,
+    )::Nothing where {F, G}
+    return TCP._accept(f, listener; setup = setup, threadpool = threadpool, drain_timeout = drain_timeout)
 end
 
 """
